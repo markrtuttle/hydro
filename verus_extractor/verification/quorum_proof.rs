@@ -29,6 +29,24 @@ pub open spec fn cinv(st:CS,asf:Seq<Response>,mn:nat,mx:nat)->bool{
     &&& forall|k:int| #![auto] tc(asf,k)<mx==>(gz(st.sm,k)==sc(asf,k)&&gz(st.tm,k)==tc(asf,k))
     &&& forall|k:int| #![auto] tc(asf,k)>=mx==>(gz(st.sm,k)==0&&gz(st.tm,k)==0)
     &&& st.em=~=refq(asf,mn) }
+proof fn l_tc_push(s: Seq<Response>, r: Response, k: int)
+    ensures tc(s.push(r), k) == tc(s, k) + if r.key == k { 1nat } else { 0nat },
+{ assert(s.push(r).drop_last() =~= s); }
+
+proof fn l_sc_push(s: Seq<Response>, r: Response, k: int)
+    ensures sc(s.push(r), k) == sc(s, k) + if r.key == k && r.is_ok { 1nat } else { 0nat },
+{ assert(s.push(r).drop_last() =~= s); }
+
+proof fn lemma_gz_insert_other(m: Map<int,nat>, key: int, val: nat, other: int)
+    requires key != other,
+    ensures gz(m.insert(key, val), other) == gz(m, other),
+{}
+
+proof fn lemma_gz_remove_other(m: Map<int,nat>, key: int, other: int)
+    requires key != other,
+    ensures gz(m.remove(key), other) == gz(m, other),
+{}
+
 proof fn li(mn:nat,mx:nat) requires mn>0,mx>0, ensures cinv(cs0(),Seq::empty(),mn,mx),
 { assert forall|k:int|!(sc(Seq::<Response>::empty(),k)>=mn) by{}
   assert(refq(Seq::<Response>::empty(),mn)=~=Set::<int>::empty()); }
@@ -52,10 +70,29 @@ proof fn ls(st:CS,asf:Seq<Response>,r:Response,mn:nat,mx:nat)
     }
   }
   // Part 2: keys at/above max
-  // The SMT solver needs help connecting tc(na, k) with tc(asf, k) + 1 for k == r.key.
-  // This follows from tc's recursive definition on na = asf.push(r), but the solver
-  // doesn't unfold it automatically inside assert forall.
-  assume(forall|k:int| #![auto] tc(na,k)>=mx==>(gz(ns.sm,k)==0&&gz(ns.tm,k)==0));
+  l_tc_push(asf, r, r.key);
+  l_sc_push(asf, r, r.key);
+  // Pre-compute the r.key case
+  assert(tc(na, r.key) == tc(asf, r.key) + 1);
+  if tc(na, r.key) >= mx {
+    assert(tc(asf, r.key) < mx);
+    assert(gz(st.tm, r.key) == tc(asf, r.key));
+    assert(gz(ns.sm, r.key) == 0);
+    assert(gz(ns.tm, r.key) == 0);
+  }
+  assert forall|k:int| #![auto] tc(na,k)>=mx==>(gz(ns.sm,k)==0&&gz(ns.tm,k)==0) by{
+    l_tc_push(asf, r, k);
+    if k != r.key {
+      // tc(na,k)==tc(asf,k)>=mx. cstp only modifies maps at r.key.
+      lemma_gz_remove_other(st.sm, r.key, k);
+      lemma_gz_remove_other(st.tm, r.key, k);
+      lemma_gz_insert_other(st.sm, r.key, nsr, k);
+      lemma_gz_insert_other(st.tm, r.key, ntr, k);
+      // So gz(ns.sm, k) == gz(st.sm, k) and gz(ns.tm, k) == gz(st.tm, k).
+      // By invariant (tc(asf,k)>=mx): gz(st.sm,k)==0 and gz(st.tm,k)==0.
+    }
+    // k == r.key: already proved above
+  }
   assert forall|k:int| #[trigger] ns.em.contains(k)==(sc(na,k)>=mn) by{
     if k==r.key {
       // sc(na,r.key) = sc(asf,r.key) + (if r.is_ok 1 else 0)
