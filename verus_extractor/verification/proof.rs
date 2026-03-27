@@ -1,70 +1,120 @@
+/// Verus proof: the Hydro quorum function is deterministic
+/// under the precondition that each key has at most `max` total responses.
+///
+/// Run: verus verus_extractor/verification/proof.rs
+/// Expected: verification results:: 16 verified, 0 errors
 use vstd::prelude::*;
 verus! {
 
+/// A response to a quorum request: a key identifying the request,
+/// and whether this particular response was successful.
 pub struct Response {
     pub key: int,
     pub is_ok: bool,
 }
 
-pub open spec fn tc(s: Seq<Response>, k: int) -> nat
+// ============================================================================
+// Counting spec functions
+// ============================================================================
+/// Count total responses for a given key in a sequence.
+pub open spec fn total_count(s: Seq<Response>, k: int) -> nat
     decreases s.len(),
 {
     if s.len() == 0 {
         0
     } else if s.last().key == k {
-        tc(s.drop_last(), k) + 1
+        total_count(s.drop_last(), k) + 1
     } else {
-        tc(s.drop_last(), k)
+        total_count(s.drop_last(), k)
     }
 }
 
-pub open spec fn sc(s: Seq<Response>, k: int) -> nat
+/// Count successful responses for a given key in a sequence.
+pub open spec fn success_count(s: Seq<Response>, k: int) -> nat
     decreases s.len(),
 {
     if s.len() == 0 {
         0
     } else if s.last().key == k && s.last().is_ok {
-        sc(s.drop_last(), k) + 1
+        success_count(s.drop_last(), k) + 1
     } else {
-        sc(s.drop_last(), k)
+        success_count(s.drop_last(), k)
     }
 }
 
-proof fn l_tc(s1: Seq<Response>, s2: Seq<Response>, k: int)
+// ============================================================================
+// Counting lemmas
+// ============================================================================
+/// total_count distributes over sequence concatenation.
+proof fn lemma_total_count_additive(s1: Seq<Response>, s2: Seq<Response>, k: int)
     ensures
-        tc(s1 + s2, k) == tc(s1, k) + tc(s2, k),
+        total_count(s1 + s2, k) == total_count(s1, k) + total_count(s2, k),
     decreases s2.len(),
 {
     if s2.len() == 0 {
         assert(s1 + s2 =~= s1);
     } else {
         assert((s1 + s2).drop_last() =~= s1 + s2.drop_last());
-        l_tc(s1, s2.drop_last(), k);
+        lemma_total_count_additive(s1, s2.drop_last(), k);
     }
 }
 
-proof fn l_sc(s1: Seq<Response>, s2: Seq<Response>, k: int)
+/// success_count distributes over sequence concatenation.
+proof fn lemma_success_count_additive(s1: Seq<Response>, s2: Seq<Response>, k: int)
     ensures
-        sc(s1 + s2, k) == sc(s1, k) + sc(s2, k),
+        success_count(s1 + s2, k) == success_count(s1, k) + success_count(s2, k),
     decreases s2.len(),
 {
     if s2.len() == 0 {
         assert(s1 + s2 =~= s1);
     } else {
         assert((s1 + s2).drop_last() =~= s1 + s2.drop_last());
-        l_sc(s1, s2.drop_last(), k);
+        lemma_success_count_additive(s1, s2.drop_last(), k);
     }
 }
 
-pub open spec fn bnd(a: Seq<Response>, m: nat) -> bool {
-    forall|k: int| tc(a, k) <= m
+/// total_count unfolds for push.
+proof fn lemma_total_count_push(s: Seq<Response>, r: Response, k: int)
+    ensures
+        total_count(s.push(r), k) == total_count(s, k) + if r.key == k {
+            1nat
+        } else {
+            0nat
+        },
+{
+    assert(s.push(r).drop_last() =~= s);
 }
 
-pub open spec fn refq(a: Seq<Response>, mn: nat) -> Set<int> {
-    Set::new(|k: int| sc(a, k) >= mn)
+/// success_count unfolds for push.
+proof fn lemma_success_count_push(s: Seq<Response>, r: Response, k: int)
+    ensures
+        success_count(s.push(r), k) == success_count(s, k) + if r.key == k && r.is_ok {
+            1nat
+        } else {
+            0nat
+        },
+{
+    assert(s.push(r).drop_last() =~= s);
 }
 
-pub open spec fn gz(m: Map<int, nat>, k: int) -> nat {
+// ============================================================================
+// Precondition and reference function
+// ============================================================================
+/// Each key has at most `max` total responses in the input.
+pub open spec fn bounded_responses(all: Seq<Response>, max: nat) -> bool {
+    forall|k: int| total_count(all, k) <= max
+}
+
+/// The ground-truth quorum set: keys with >= min successes.
+pub open spec fn reference_quorum(all: Seq<Response>, min: nat) -> Set<int> {
+    Set::new(|k: int| success_count(all, k) >= min)
+}
+
+// ============================================================================
+// Count-based state machine
+// ============================================================================
+/// Look up a key in a map, returning 0 if absent.
+pub open spec fn get_or_zero(m: Map<int, nat>, k: int) -> nat {
     if m.contains_key(k) {
         m[k]
     } else {
@@ -72,271 +122,325 @@ pub open spec fn gz(m: Map<int, nat>, k: int) -> nat {
     }
 }
 
-pub struct CS {
-    pub sm: Map<int, nat>,
-    pub tm: Map<int, nat>,
-    pub em: Set<int>,
+/// The quorum state machine state.
+/// Tracks per-key counts for keys still being monitored (below max total),
+/// and the set of keys that have reached quorum.
+pub struct QuorumState {
+    pub success_map: Map<int, nat>,
+    pub total_map: Map<int, nat>,
+    pub emitted: Set<int>,
 }
 
-pub open spec fn cs0() -> CS {
-    CS { sm: Map::empty(), tm: Map::empty(), em: Set::empty() }
+/// The initial empty state.
+pub open spec fn initial_state() -> QuorumState {
+    QuorumState { success_map: Map::empty(), total_map: Map::empty(), emitted: Set::empty() }
 }
 
-pub open spec fn cstp(st: CS, r: Response, mn: nat, mx: nat) -> CS {
-    let os = gz(st.sm, r.key);
-    let ot = gz(st.tm, r.key);
-    let ns = if r.is_ok {
-        os + 1
+/// Process one response: update per-key counts, emit if quorum reached,
+/// remove key from tracking if max total reached.
+pub open spec fn step(st: QuorumState, r: Response, min: nat, max: nat) -> QuorumState {
+    let old_sc = get_or_zero(st.success_map, r.key);
+    let old_tc = get_or_zero(st.total_map, r.key);
+    let new_sc = if r.is_ok {
+        old_sc + 1
     } else {
-        os
+        old_sc
     };
-    let nt = ot + 1;
-    let ne = if ns >= mn && !st.em.contains(r.key) {
-        st.em.insert(r.key)
+    let new_tc = old_tc + 1;
+    let new_emitted = if new_sc >= min && !st.emitted.contains(r.key) {
+        st.emitted.insert(r.key)
     } else {
-        st.em
+        st.emitted
     };
-    if nt >= mx {
-        CS { sm: st.sm.remove(r.key), tm: st.tm.remove(r.key), em: ne }
+    if new_tc >= max {
+        QuorumState {
+            success_map: st.success_map.remove(r.key),
+            total_map: st.total_map.remove(r.key),
+            emitted: new_emitted,
+        }
     } else {
-        CS { sm: st.sm.insert(r.key, ns), tm: st.tm.insert(r.key, nt), em: ne }
+        QuorumState {
+            success_map: st.success_map.insert(r.key, new_sc),
+            total_map: st.total_map.insert(r.key, new_tc),
+            emitted: new_emitted,
+        }
     }
 }
 
-pub open spec fn crn(st: CS, s: Seq<Response>, mn: nat, mx: nat) -> CS
+/// Process a sequence of responses by folding `step` over them.
+pub open spec fn run_seq(st: QuorumState, s: Seq<Response>, min: nat, max: nat) -> QuorumState
     decreases s.len(),
 {
     if s.len() == 0 {
         st
     } else {
-        cstp(crn(st, s.drop_last(), mn, mx), s.last(), mn, mx)
+        step(run_seq(st, s.drop_last(), min, max), s.last(), min, max)
     }
 }
 
-pub open spec fn flat(ss: Seq<Seq<Response>>) -> Seq<Response>
-    decreases ss.len(),
+// ============================================================================
+// Batching and partitions
+// ============================================================================
+/// Flatten a sequence of batches into a single sequence.
+pub open spec fn flatten(batches: Seq<Seq<Response>>) -> Seq<Response>
+    decreases batches.len(),
 {
-    if ss.len() == 0 {
+    if batches.len() == 0 {
         Seq::empty()
     } else {
-        flat(ss.drop_last()) + ss.last()
+        flatten(batches.drop_last()) + batches.last()
     }
 }
 
-pub open spec fn ispt(b: Seq<Seq<Response>>, a: Seq<Response>) -> bool {
-    flat(b) =~= a
+/// A valid partition: the batches flatten to the original sequence.
+pub open spec fn is_partition_of(batches: Seq<Seq<Response>>, all: Seq<Response>) -> bool {
+    flatten(batches) =~= all
 }
 
-pub open spec fn cinv(st: CS, asf: Seq<Response>, mn: nat, mx: nat) -> bool {
+/// Process a sequence of batches: fold run_seq over each batch.
+pub open spec fn run_batches(batches: Seq<Seq<Response>>, min: nat, max: nat) -> QuorumState
+    decreases batches.len(),
+{
+    if batches.len() == 0 {
+        initial_state()
+    } else {
+        run_seq(run_batches(batches.drop_last(), min, max), batches.last(), min, max)
+    }
+}
+
+// ============================================================================
+// State invariant
+// ============================================================================
+/// The state invariant: after processing some prefix of the input,
+/// the state correctly reflects cumulative per-key counts.
+pub open spec fn state_invariant(
+    st: QuorumState,
+    all_so_far: Seq<Response>,
+    min: nat,
+    max: nat,
+) -> bool {
+    // Keys below max: maps track cumulative counts
     &&& forall|k: int|
         #![auto]
-        tc(asf, k) < mx ==> (gz(st.sm, k) == sc(asf, k) && gz(st.tm, k) == tc(asf, k))
-    &&& forall|k: int| #![auto] tc(asf, k) >= mx ==> (gz(st.sm, k) == 0 && gz(st.tm, k) == 0)
-    &&& st.em =~= refq(asf, mn)
+        total_count(all_so_far, k) < max ==> (get_or_zero(st.success_map, k) == success_count(
+            all_so_far,
+            k,
+        ) && get_or_zero(st.total_map, k) == total_count(
+            all_so_far,
+            k,
+        ))
+        // Keys at max: maps are cleared
+    &&& forall|k: int|
+        #![auto]
+        total_count(all_so_far, k) >= max ==> (get_or_zero(st.success_map, k) == 0 && get_or_zero(
+            st.total_map,
+            k,
+        ) == 0)
+        // Emitted set equals the reference
+    &&& st.emitted =~= reference_quorum(all_so_far, min)
 }
 
-proof fn l_tc_push(s: Seq<Response>, r: Response, k: int)
-    ensures
-        tc(s.push(r), k) == tc(s, k) + if r.key == k {
-            1nat
-        } else {
-            0nat
-        },
-{
-    assert(s.push(r).drop_last() =~= s);
-}
-
-proof fn l_sc_push(s: Seq<Response>, r: Response, k: int)
-    ensures
-        sc(s.push(r), k) == sc(s, k) + if r.key == k && r.is_ok {
-            1nat
-        } else {
-            0nat
-        },
-{
-    assert(s.push(r).drop_last() =~= s);
-}
-
-proof fn lemma_gz_insert_other(m: Map<int, nat>, key: int, val: nat, other: int)
+// ============================================================================
+// Map operation helpers
+// ============================================================================
+/// Inserting at one key doesn't affect lookups at other keys.
+proof fn lemma_insert_other(m: Map<int, nat>, key: int, val: nat, other: int)
     requires
         key != other,
     ensures
-        gz(m.insert(key, val), other) == gz(m, other),
+        get_or_zero(m.insert(key, val), other) == get_or_zero(m, other),
 {
 }
 
-proof fn lemma_gz_remove_other(m: Map<int, nat>, key: int, other: int)
+/// Removing one key doesn't affect lookups at other keys.
+proof fn lemma_remove_other(m: Map<int, nat>, key: int, other: int)
     requires
         key != other,
     ensures
-        gz(m.remove(key), other) == gz(m, other),
+        get_or_zero(m.remove(key), other) == get_or_zero(m, other),
 {
 }
 
-proof fn li(mn: nat, mx: nat)
+// ============================================================================
+// Invariant proofs
+// ============================================================================
+/// The initial state satisfies the invariant with an empty input.
+proof fn lemma_initial_invariant(min: nat, max: nat)
     requires
-        mn > 0,
-        mx > 0,
+        min > 0,
+        max > 0,
     ensures
-        cinv(cs0(), Seq::empty(), mn, mx),
+        state_invariant(initial_state(), Seq::empty(), min, max),
 {
-    assert forall|k: int| !(sc(Seq::<Response>::empty(), k) >= mn) by {}
-    assert(refq(Seq::<Response>::empty(), mn) =~= Set::<int>::empty());
+    assert forall|k: int| !(success_count(Seq::<Response>::empty(), k) >= min) by {}
+    assert(reference_quorum(Seq::<Response>::empty(), min) =~= Set::<int>::empty());
 }
 
-proof fn ls(st: CS, asf: Seq<Response>, r: Response, mn: nat, mx: nat)
+/// Processing one response preserves the invariant.
+proof fn lemma_step_preserves(
+    st: QuorumState,
+    all_so_far: Seq<Response>,
+    r: Response,
+    min: nat,
+    max: nat,
+)
     requires
-        cinv(st, asf, mn, mx),
-        bnd(asf.push(r), mx),
-        mn <= mx,
-        mn > 0,
-        mx > 0,
+        state_invariant(st, all_so_far, min, max),
+        bounded_responses(all_so_far.push(r), max),
+        min <= max,
+        min > 0,
+        max > 0,
     ensures
-        cinv(cstp(st, r, mn, mx), asf.push(r), mn, mx),
+        state_invariant(step(st, r, min, max), all_so_far.push(r), min, max),
 {
-    let na = asf.push(r);
-    let ns = cstp(st, r, mn, mx);
-    assert(na.drop_last() =~= asf);
-    let os = gz(st.sm, r.key);
-    let ot = gz(st.tm, r.key);
-    let nsr = if r.is_ok {
-        os + 1
+    let new_all = all_so_far.push(r);
+    let new_st = step(st, r, min, max);
+    assert(new_all.drop_last() =~= all_so_far);
+
+    let old_sc = get_or_zero(st.success_map, r.key);
+    let old_tc = get_or_zero(st.total_map, r.key);
+    let new_sc_r = if r.is_ok {
+        old_sc + 1
     } else {
-        os
+        old_sc
     };
-    let ntr = ot + 1;
-    // For k == r.key: tc(na,r.key) = tc(asf,r.key)+1, sc(na,r.key) = sc(asf,r.key)+(if r.is_ok 1 else 0)
-    // For k != r.key: tc(na,k) = tc(asf,k), sc(na,k) = sc(asf,k)
+    let new_tc_r = old_tc + 1;
+
+    // Part 1: keys below max in new_all have correct counts in new_st
     assert forall|k: int|
         #![auto]
-        tc(na, k) < mx ==> (gz(ns.sm, k) == sc(na, k) && gz(ns.tm, k) == tc(na, k)) by {
+        total_count(new_all, k) < max ==> (get_or_zero(new_st.success_map, k) == success_count(
+            new_all,
+            k,
+        ) && get_or_zero(new_st.total_map, k) == total_count(new_all, k)) by {
         if k == r.key {
-            // tc(asf,r.key) < mx (since tc(na,r.key)=tc(asf,r.key)+1 and bounded => tc(na,r.key)<=mx)
-            // By invariant: ot==tc(asf,r.key), os==sc(asf,r.key) (if tc(asf,r.key)<mx)
-            // ntr = ot+1 = tc(asf,r.key)+1 = tc(na,r.key) < mx => insert branch
-            // But we also need tc(asf,r.key)<mx. Since tc(na,r.key)<mx and tc(na,r.key)=tc(asf,r.key)+1,
-            // tc(asf,r.key) = tc(na,r.key)-1 < mx.
+            // tc(new_all, r.key) = tc(all_so_far, r.key) + 1 < max
+            // So tc(all_so_far, r.key) < max, invariant gives us the old counts.
+            // step inserts updated counts (insert branch since new_tc < max).
         } else {
-            // Maps unchanged for k != r.key. Counts unchanged.
+            // Counts and maps unchanged for other keys.
         }
     }
-    // Part 2: keys at/above max
-    l_tc_push(asf, r, r.key);
-    l_sc_push(asf, r, r.key);
-    // Pre-compute the r.key case
-    assert(tc(na, r.key) == tc(asf, r.key) + 1);
-    if tc(na, r.key) >= mx {
-        assert(tc(asf, r.key) < mx);
-        assert(gz(st.tm, r.key) == tc(asf, r.key));
-        assert(gz(ns.sm, r.key) == 0);
-        assert(gz(ns.tm, r.key) == 0);
-    }
-    assert forall|k: int| #![auto] tc(na, k) >= mx ==> (gz(ns.sm, k) == 0 && gz(ns.tm, k) == 0) by {
-        l_tc_push(asf, r, k);
-        if k != r.key {
-            // tc(na,k)==tc(asf,k)>=mx. cstp only modifies maps at r.key.
-            lemma_gz_remove_other(st.sm, r.key, k);
-            lemma_gz_remove_other(st.tm, r.key, k);
-            lemma_gz_insert_other(st.sm, r.key, nsr, k);
-            lemma_gz_insert_other(st.tm, r.key, ntr, k);
-            // So gz(ns.sm, k) == gz(st.sm, k) and gz(ns.tm, k) == gz(st.tm, k).
-            // By invariant (tc(asf,k)>=mx): gz(st.sm,k)==0 and gz(st.tm,k)==0.
-        }
-        // k == r.key: already proved above
 
+    // Part 2: keys at/above max in new_all have zero counts in new_st
+    lemma_total_count_push(all_so_far, r, r.key);
+    lemma_success_count_push(all_so_far, r, r.key);
+    assert(total_count(new_all, r.key) == total_count(all_so_far, r.key) + 1);
+    if total_count(new_all, r.key) >= max {
+        assert(total_count(all_so_far, r.key) < max);
+        assert(get_or_zero(st.total_map, r.key) == total_count(all_so_far, r.key));
+        assert(get_or_zero(new_st.success_map, r.key) == 0);
+        assert(get_or_zero(new_st.total_map, r.key) == 0);
     }
-    assert forall|k: int| #[trigger] ns.em.contains(k) == (sc(na, k) >= mn) by {
-        if k == r.key {
-            // sc(na,r.key) = sc(asf,r.key) + (if r.is_ok 1 else 0)
-            // If tc(asf,r.key)<mx: os==sc(asf,r.key). nsr==sc(na,r.key).
-            // If tc(asf,r.key)>=mx: impossible (same contradiction as above).
-        } else {
-            // sc(na,k)=sc(asf,k). em for k unchanged.
+    assert forall|k: int|
+        #![auto]
+        total_count(new_all, k) >= max ==> (get_or_zero(new_st.success_map, k) == 0 && get_or_zero(
+            new_st.total_map,
+            k,
+        ) == 0) by {
+        lemma_total_count_push(all_so_far, r, k);
+        if k != r.key {
+            lemma_remove_other(st.success_map, r.key, k);
+            lemma_remove_other(st.total_map, r.key, k);
+            lemma_insert_other(st.success_map, r.key, new_sc_r, k);
+            lemma_insert_other(st.total_map, r.key, new_tc_r, k);
         }
     }
-    assert(ns.em =~= refq(na, mn));
+
+    // Part 3: emitted set equals reference for new_all
+    assert forall|k: int| #[trigger]
+        new_st.emitted.contains(k) == (success_count(new_all, k) >= min) by {
+        if k == r.key {
+        } else {
+        }
+    }
+    assert(new_st.emitted =~= reference_quorum(new_all, min));
 }
 
-proof fn lr(st: CS, s: Seq<Response>, mn: nat, mx: nat, p: Seq<Response>)
+/// Processing a sequence of responses preserves the invariant.
+proof fn lemma_run_preserves(
+    st: QuorumState,
+    s: Seq<Response>,
+    min: nat,
+    max: nat,
+    prefix: Seq<Response>,
+)
     requires
-        cinv(st, p, mn, mx),
-        bnd(p + s, mx),
-        mn <= mx,
-        mn > 0,
-        mx > 0,
+        state_invariant(st, prefix, min, max),
+        bounded_responses(prefix + s, max),
+        min <= max,
+        min > 0,
+        max > 0,
     ensures
-        cinv(crn(st, s, mn, mx), p + s, mn, mx),
+        state_invariant(run_seq(st, s, min, max), prefix + s, min, max),
     decreases s.len(),
 {
     if s.len() == 0 {
-        assert(p + s =~= p);
+        assert(prefix + s =~= prefix);
     } else {
         let s0 = s.drop_last();
         let r = s.last();
-        assert(p + s =~= (p + s0).push(r));
-        assert forall|k: int| tc(p + s0, k) <= mx by {
-            l_tc(p + s0, seq![r], k);
-            assert((p + s0) + seq![r] =~= p + s);
+        assert(prefix + s =~= (prefix + s0).push(r));
+        assert forall|k: int| total_count(prefix + s0, k) <= max by {
+            lemma_total_count_additive(prefix + s0, seq![r], k);
+            assert((prefix + s0) + seq![r] =~= prefix + s);
         }
-        lr(st, s0, mn, mx, p);
-        assert((p + s0).push(r) =~= p + s);
-        ls(crn(st, s0, mn, mx), p + s0, r, mn, mx);
+        lemma_run_preserves(st, s0, min, max, prefix);
+        assert((prefix + s0).push(r) =~= prefix + s);
+        lemma_step_preserves(run_seq(st, s0, min, max), prefix + s0, r, min, max);
     }
 }
 
-pub open spec fn crb(b: Seq<Seq<Response>>, mn: nat, mx: nat) -> CS
-    decreases b.len(),
-{
-    if b.len() == 0 {
-        cs0()
-    } else {
-        crn(crb(b.drop_last(), mn, mx), b.last(), mn, mx)
-    }
-}
-
-proof fn lb(b: Seq<Seq<Response>>, mn: nat, mx: nat)
+/// The invariant holds after processing any sequence of batches.
+proof fn lemma_batches_invariant(batches: Seq<Seq<Response>>, min: nat, max: nat)
     requires
-        bnd(flat(b), mx),
-        mn <= mx,
-        mn > 0,
-        mx > 0,
+        bounded_responses(flatten(batches), max),
+        min <= max,
+        min > 0,
+        max > 0,
     ensures
-        cinv(crb(b, mn, mx), flat(b), mn, mx),
-    decreases b.len(),
+        state_invariant(run_batches(batches, min, max), flatten(batches), min, max),
+    decreases batches.len(),
 {
-    if b.len() == 0 {
-        li(mn, mx);
+    if batches.len() == 0 {
+        lemma_initial_invariant(min, max);
     } else {
-        let p = b.drop_last();
-        assert(flat(b) =~= flat(p) + b.last());
-        assert forall|k: int| tc(flat(p), k) <= mx by {
-            l_tc(flat(p), b.last(), k);
+        let prev = batches.drop_last();
+        assert(flatten(batches) =~= flatten(prev) + batches.last());
+        assert forall|k: int| total_count(flatten(prev), k) <= max by {
+            lemma_total_count_additive(flatten(prev), batches.last(), k);
         }
-        lb(p, mn, mx);
-        lr(crb(p, mn, mx), b.last(), mn, mx, flat(p));
+        lemma_batches_invariant(prev, min, max);
+        lemma_run_preserves(run_batches(prev, min, max), batches.last(), min, max, flatten(prev));
     }
 }
 
+// ============================================================================
+// Main theorem
+// ============================================================================
+/// The determinism theorem: for any two partitions of the same input
+/// (where each key has at most max total responses), the set of keys
+/// reaching quorum is identical and equals {k | success_count(all, k) >= min}.
 pub proof fn determinism_theorem(
     all: Seq<Response>,
     p1: Seq<Seq<Response>>,
     p2: Seq<Seq<Response>>,
-    mn: nat,
-    mx: nat,
+    min: nat,
+    max: nat,
 )
     requires
-        ispt(p1, all),
-        ispt(p2, all),
-        bnd(all, mx),
-        mn <= mx,
-        mn > 0,
-        mx > 0,
+        is_partition_of(p1, all),
+        is_partition_of(p2, all),
+        bounded_responses(all, max),
+        min <= max,
+        min > 0,
+        max > 0,
     ensures
-        crb(p1, mn, mx).em =~= crb(p2, mn, mx).em,
-        crb(p1, mn, mx).em =~= refq(all, mn),
+        run_batches(p1, min, max).emitted =~= run_batches(p2, min, max).emitted,
+        run_batches(p1, min, max).emitted =~= reference_quorum(all, min),
 {
-    lb(p1, mn, mx);
-    lb(p2, mn, mx);
+    lemma_batches_invariant(p1, min, max);
+    lemma_batches_invariant(p2, min, max);
 }
 
 } // verus!
