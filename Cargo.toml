@@ -23,6 +23,7 @@ members = [
     "sinktools",
     "variadics_macro",
     "variadics",
+    "verus_extractor",
     "website_playground",
 ]
 exclude = ["template"]
