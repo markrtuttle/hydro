@@ -13,7 +13,8 @@ use std::fs;
 
 use quote::ToTokens;
 
-mod extract;fn main() {
+mod extract;
+fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage: verus_extractor <input.rs> [output.rs]");

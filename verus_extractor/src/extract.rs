@@ -8,7 +8,7 @@
 //! - `manual_proof!(...)` → removed
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 
 /// Top-level entry point: extract an entire file.
 pub fn extract_file(file: &syn::File) -> TokenStream {
@@ -79,8 +79,7 @@ fn transform_tokens(tokens: TokenStream) -> TokenStream {
             }
             TokenTree::Group(group) => {
                 let inner = transform_tokens(group.stream());
-                let mut new_group =
-                    proc_macro2::Group::new(group.delimiter(), inner);
+                let mut new_group = proc_macro2::Group::new(group.delimiter(), inner);
                 new_group.set_span(group.span());
                 output.extend(std::iter::once(TokenTree::Group(new_group)));
             }
@@ -142,9 +141,10 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                             // consume `=`
                             consume_punct(&mut iter, '=');
                             // consume `use`
-                            if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use") {
+                            if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use")
+                            {
                                 iter.next(); // consume `use`
-                                // consume `::`
+                                             // consume `::`
                                 consume_punct(&mut iter, ':');
                                 consume_punct(&mut iter, ':');
                                 // Now we have either `state_null::<Type>()` or `state(...)`
@@ -157,7 +157,8 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                                         // consume `<Type>`
                                         let type_tokens = consume_angle_brackets(&mut iter);
                                         // consume `()`
-                                        if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                                        if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                                        {
                                             iter.next();
                                         }
                                         // consume `;`
@@ -191,11 +192,13 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                         // consume `=`
                         if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
                             iter.next(); // consume `=`
-                            if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use") {
+                            if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use")
+                            {
                                 iter.next(); // consume `use`
 
                                 // Check for `use(...)` vs `use::style(...)`
-                                if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                                if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                                {
                                     let group = iter.next().unwrap();
                                     if let TokenTree::Group(g) = group {
                                         // Parse: collection, nondet!(...)
@@ -205,7 +208,8 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                                         uses.push((name_str, collection));
                                         continue;
                                     }
-                                } else if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+                                } else if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                                {
                                     // `use::style(...)` — consume `::style(...)`
                                     consume_punct(&mut iter, ':');
                                     consume_punct(&mut iter, ':');
@@ -284,10 +288,7 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
 }
 
 /// Consume a specific punctuation character from the iterator.
-fn consume_punct(
-    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
-    ch: char,
-) {
+fn consume_punct(iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>, ch: char) {
     if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ch) {
         iter.next();
     }
@@ -372,13 +373,15 @@ fn strip_property_annotations(tokens: TokenStream) -> TokenStream {
                     // Skip: ident `=` manual_proof `!` (...)
                     if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
                         iter.next(); // consume `=`
-                        // consume `manual_proof`
-                        if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "manual_proof") {
+                                     // consume `manual_proof`
+                        if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "manual_proof")
+                        {
                             iter.next(); // consume `manual_proof`
-                            // consume `!`
-                            if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                                         // consume `!`
+                            if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                            {
                                 iter.next(); // consume `!`
-                                // consume `(...)`
+                                             // consume `(...)`
                                 if matches!(iter.peek(), Some(TokenTree::Group(_))) {
                                     iter.next(); // consume group
                                 }
@@ -393,7 +396,8 @@ fn strip_property_annotations(tokens: TokenStream) -> TokenStream {
             // (we'll clean up trailing commas in a second pass if needed)
             TokenTree::Punct(p) if p.as_char() == ',' => {
                 // Peek ahead to see if next is a property annotation
-                if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "commutative" || i.to_string() == "idempotent") {
+                if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "commutative" || i.to_string() == "idempotent")
+                {
                     // Don't emit this comma — the annotation will be stripped
                     continue;
                 }

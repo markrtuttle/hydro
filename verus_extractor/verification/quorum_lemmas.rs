@@ -5,8 +5,8 @@
 //! - The state invariant preservation across ticks
 //! - The relationship between tick emissions and the reference function
 
-use vstd::prelude::*;
 use super::quorum_model::*;
+use vstd::prelude::*;
 
 verus! {
 
