@@ -52,4 +52,5 @@
     "evenBetterToml.formatter.crlf": false,
     "evenBetterToml.formatter.indentEntries": false,
     "evenBetterToml.formatter.indentTables": false,
+    "kiroAgent.configureMCP": "Disabled",
 }
