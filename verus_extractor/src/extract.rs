@@ -106,19 +106,22 @@ fn extract_q_macro(tokens: TokenStream) -> TokenStream {
     transform_tokens(stripped)
 }
 
-/// Expand a `sliced! { ... }` block into a plain block with comments marking the structure.
+/// Expand a `sliced! { ... }` block.
 ///
-/// The expansion:
-/// 1. `let name = use(collection, nondet!(...));` → `let name = collection;`
-///    (with a comment noting this was a batched input)
-/// 2. `let mut name = use::state_null::<Type>();` → `let mut name: Type = Default::default();`
-///    (with a comment noting this is carried state, initially empty)
-/// 3. `let mut name = use::state(|l| init);` → `let mut name = init;`
-/// 4. The body is kept as-is (with recursive q!/nondet! extraction)
-/// 5. The whole thing is wrapped in a block that returns (body_result, state_tuple)
+/// Produces TWO things:
+/// 1. A top-level function `__sliced_tick_body_N` containing the tick body logic
+/// 2. An inline block that calls that function
 ///
-/// For Verus, the key insight is that this becomes a pure function:
-///   fn tick_body(batch: Vec<Input>, state: State) -> (Output, State)
+/// The function takes as parameters:
+/// - Each `use(...)` input (the batched collection)
+/// - Each `use::state_null` / `use::state` variable (the carried state)
+/// - Each free variable captured from the enclosing scope
+///
+/// It returns a tuple of (body_result, state1, state2, ...).
+///
+/// We use a static counter to generate unique function names.
+static SLICED_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn expand_sliced(tokens: TokenStream) -> TokenStream {
     let mut uses: Vec<(String, TokenStream)> = Vec::new(); // (name, collection_expr)
     let mut states: Vec<(String, TokenStream, bool)> = Vec::new(); // (name, type_or_init, is_null)
@@ -134,42 +137,31 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                 // Check for `let mut` (state) vs `let` (use)
                 if let Some(TokenTree::Ident(next_ident)) = iter.peek() {
                     if next_ident.to_string() == "mut" {
-                        // `let mut name = use::state_null::<Type>();` or `let mut name = use::state(...);`
-                        let mut_token = iter.next().unwrap(); // consume `mut`
+                        let mut_token = iter.next().unwrap();
                         if let Some(TokenTree::Ident(name_ident)) = iter.next() {
                             let name = name_ident.to_string();
-                            // consume `=`
                             consume_punct(&mut iter, '=');
-                            // consume `use`
                             if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use")
                             {
-                                iter.next(); // consume `use`
-                                             // consume `::`
+                                iter.next();
                                 consume_punct(&mut iter, ':');
                                 consume_punct(&mut iter, ':');
-                                // Now we have either `state_null::<Type>()` or `state(...)`
                                 if let Some(TokenTree::Ident(style_ident)) = iter.next() {
                                     let style = style_ident.to_string();
                                     if style == "state_null" {
-                                        // consume `::<Type>`
                                         consume_punct(&mut iter, ':');
                                         consume_punct(&mut iter, ':');
-                                        // consume `<Type>`
                                         let type_tokens = consume_angle_brackets(&mut iter);
-                                        // consume `()`
                                         if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
                                         {
                                             iter.next();
                                         }
-                                        // consume `;`
                                         consume_punct(&mut iter, ';');
                                         states.push((name, type_tokens, true));
                                         continue;
                                     } else if style == "state" {
-                                        // consume `(|l| init)` or `(init_fn)`
                                         if let Some(TokenTree::Group(group)) = iter.next() {
                                             let init_tokens = group.stream();
-                                            // consume `;`
                                             consume_punct(&mut iter, ';');
                                             states.push((name, init_tokens, false));
                                             continue;
@@ -177,40 +169,30 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                                     }
                                 }
                             }
-                            // If we get here, it's a regular `let mut` in the body
-                            body_tokens.extend(std::iter::once(tt)); // `let`
-                            body_tokens.extend(std::iter::once(mut_token)); // `mut`
+                            body_tokens.extend(std::iter::once(tt));
+                            body_tokens.extend(std::iter::once(mut_token));
                             body_tokens.extend(std::iter::once(TokenTree::Ident(name_ident)));
                             continue;
                         }
                     } else {
-                        // `let name = use(collection, nondet!(...));`
                         let name_str = next_ident.to_string();
-                        let name_ident = iter.next().unwrap(); // consume name
-
-                        // Check if this is a `use(...)` pattern
-                        // consume `=`
+                        let name_ident = iter.next().unwrap();
                         if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
-                            iter.next(); // consume `=`
+                            iter.next();
                             if matches!(iter.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "use")
                             {
-                                iter.next(); // consume `use`
-
-                                // Check for `use(...)` vs `use::style(...)`
+                                iter.next();
                                 if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
                                 {
                                     let group = iter.next().unwrap();
                                     if let TokenTree::Group(g) = group {
-                                        // Parse: collection, nondet!(...)
                                         let collection = extract_first_arg(g.stream());
-                                        // consume `;`
                                         consume_punct(&mut iter, ';');
                                         uses.push((name_str, collection));
                                         continue;
                                     }
                                 } else if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                                 {
-                                    // `use::style(...)` — consume `::style(...)`
                                     consume_punct(&mut iter, ':');
                                     consume_punct(&mut iter, ':');
                                     if let Some(TokenTree::Ident(_style)) = iter.next() {
@@ -223,11 +205,9 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                                     }
                                 }
                             }
-                            // Not a use(...) — it's a regular let in the body
                             body_tokens.extend(quote! { let #name_ident = });
                             continue;
                         }
-                        // No `=` — just a `let name;` or similar
                         body_tokens.extend(std::iter::once(tt));
                         body_tokens.extend(std::iter::once(name_ident));
                         continue;
@@ -235,56 +215,338 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
                 }
             }
         }
-
-        // Everything else is body
         body_tokens.extend(std::iter::once(tt));
     }
 
-    // Now generate the output block
     let transformed_body = transform_tokens(body_tokens);
 
-    // Generate use bindings as comments + let statements
-    let mut result = TokenStream::new();
+    // Collect all identifiers defined in the body (let bindings)
+    let body_defined = collect_let_bindings(&transformed_body);
 
-    // Comment header
-    result.extend(quote! {
-        /* === sliced! expansion === */
-    });
+    // Collect all identifiers used in the body
+    let body_used = collect_identifiers(&transformed_body);
 
-    // Use bindings: `let name = collection;`
-    for (name, collection) in &uses {
-        let name_ident = format_ident!("{}", name);
-        let transformed_collection = transform_tokens(collection.clone());
-        result.extend(quote! {
-            /* batched input (was: use(collection, nondet!(...))) */
-            let #name_ident = #transformed_collection;
-        });
-    }
+    // Free variables = used but not defined in body, and not a use/state name, and not a keyword
+    let use_names: std::collections::HashSet<String> =
+        uses.iter().map(|(n, _)| n.clone()).collect();
+    let state_names: std::collections::HashSet<String> =
+        states.iter().map(|(n, _, _)| n.clone()).collect();
 
-    // State bindings
-    for (name, type_or_init, is_null) in &states {
-        let name_ident = format_ident!("{}", name);
-        if *is_null {
-            let type_tokens = transform_tokens(type_or_init.clone());
-            result.extend(quote! {
-                /* carried state, initially empty (was: use::state_null) */
-                let mut #name_ident : #type_tokens = Default::default();
-            });
-        } else {
-            let init_tokens = transform_tokens(type_or_init.clone());
-            result.extend(quote! {
-                /* carried state with initial value (was: use::state) */
-                let mut #name_ident = #init_tokens;
-            });
+    let free_vars: Vec<String> = body_used
+        .into_iter()
+        .filter(|id| {
+            !body_defined.contains(id)
+                && !use_names.contains(id)
+                && !state_names.contains(id)
+                && !is_rust_keyword_or_builtin(id)
+                && id != "_"
+                && !id.starts_with('_')
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    // Generate unique function name
+    let counter = SLICED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let fn_name = format_ident!("__sliced_tick_body_{}", counter);
+
+    // Build function parameters
+    let use_params: Vec<TokenStream> = uses
+        .iter()
+        .map(|(name, _)| {
+            let id = format_ident!("{}", name);
+            quote! { #id: _ }
+        })
+        .collect();
+
+    let state_params: Vec<TokenStream> = states
+        .iter()
+        .map(|(name, type_or_init, is_null)| {
+            let id = format_ident!("{}", name);
+            if *is_null {
+                let ty = transform_tokens(type_or_init.clone());
+                quote! { mut #id: #ty }
+            } else {
+                quote! { mut #id: _ }
+            }
+        })
+        .collect();
+
+    let free_params: Vec<TokenStream> = free_vars
+        .iter()
+        .map(|name| {
+            let id = format_ident!("{}", name);
+            quote! { #id: _ }
+        })
+        .collect();
+
+    // Build the return: (body_result, state1, state2, ...)
+    let state_return_idents: Vec<proc_macro2::Ident> = states
+        .iter()
+        .map(|(name, _, _)| format_ident!("{}", name))
+        .collect();
+
+    // Generate the top-level function
+    let all_params: Vec<&TokenStream> = use_params
+        .iter()
+        .chain(state_params.iter())
+        .chain(free_params.iter())
+        .collect();
+
+    let tick_fn = if states.is_empty() {
+        quote! {
+            /* Extracted tick body function */
+            fn #fn_name(#(#all_params),*) -> _ {
+                #transformed_body
+            }
+        }
+    } else {
+        quote! {
+            /* Extracted tick body function */
+            fn #fn_name(#(#all_params),*) -> (_, #(#state_return_idents),*) {
+                let __body_result = { #transformed_body };
+                (__body_result, #(#state_return_idents),*)
+            }
+        }
+    };
+
+    // Generate the inline call site
+    let use_args: Vec<TokenStream> = uses
+        .iter()
+        .map(|(_, collection)| transform_tokens(collection.clone()))
+        .collect();
+
+    let state_init_args: Vec<TokenStream> = states
+        .iter()
+        .map(|(_, type_or_init, is_null)| {
+            if *is_null {
+                quote! { Default::default() }
+            } else {
+                let init = transform_tokens(type_or_init.clone());
+                quote! { #init }
+            }
+        })
+        .collect();
+
+    let free_args: Vec<TokenStream> = free_vars
+        .iter()
+        .map(|name| {
+            let id = format_ident!("{}", name);
+            quote! { #id }
+        })
+        .collect();
+
+    let all_args: Vec<&TokenStream> = use_args
+        .iter()
+        .chain(state_init_args.iter())
+        .chain(free_args.iter())
+        .collect();
+
+    let state_idents: Vec<proc_macro2::Ident> = states
+        .iter()
+        .map(|(name, _, _)| format_ident!("{}", name))
+        .collect();
+
+    let call_site = if states.is_empty() {
+        quote! {
+            {
+                #tick_fn
+                #fn_name(#(#all_args),*)
+            }
+        }
+    } else {
+        quote! {
+            {
+                #tick_fn
+                let (__result, #(#state_idents),*) = #fn_name(#(#all_args),*);
+                __result
+            }
+        }
+    };
+
+    call_site
+}
+
+/// Collect identifiers that appear in `let` bindings or closure parameters in a token stream.
+fn collect_let_bindings(tokens: &TokenStream) -> std::collections::HashSet<String> {
+    let mut result = std::collections::HashSet::new();
+    let mut iter = tokens.clone().into_iter().peekable();
+
+    while let Some(tt) = iter.next() {
+        match &tt {
+            TokenTree::Ident(ident) if ident.to_string() == "let" => {
+                // Skip optional `mut`
+                if let Some(TokenTree::Ident(next)) = iter.peek() {
+                    if next.to_string() == "mut" {
+                        iter.next();
+                    }
+                }
+                if let Some(TokenTree::Ident(name)) = iter.next() {
+                    result.insert(name.to_string());
+                }
+            }
+            TokenTree::Group(g) => {
+                // Check if this group is preceded by `|` (closure params)
+                // We handle closure params by scanning for `|params| body` patterns
+                if g.delimiter() == Delimiter::Brace || g.delimiter() == Delimiter::Parenthesis {
+                    result.extend(collect_let_bindings(&g.stream()));
+                }
+            }
+            // Detect closure parameters: `|a, b, c|` or `|(a, b)|`
+            TokenTree::Punct(p) if p.as_char() == '|' => {
+                // Collect identifiers until the closing `|`
+                while let Some(next) = iter.peek() {
+                    match next {
+                        TokenTree::Punct(p2) if p2.as_char() == '|' => {
+                            iter.next(); // consume closing `|`
+                            break;
+                        }
+                        TokenTree::Ident(id) => {
+                            let name = id.to_string();
+                            if name != "mut" && name != "_" {
+                                result.insert(name);
+                            }
+                            iter.next();
+                        }
+                        TokenTree::Group(g) => {
+                            // Destructuring pattern like |(a, b)|
+                            result.extend(collect_pattern_idents(&g.stream()));
+                            iter.next();
+                        }
+                        _ => {
+                            iter.next();
+                        }
+                    }
+                }
+            }
+            TokenTree::Ident(ident)
+                if ident.to_string() == "Ok"
+                    || ident.to_string() == "Err"
+                    || ident.to_string() == "Some" =>
+            {
+                // Collect pattern bindings from Ok(v), Err(e), Some(x)
+                if let Some(TokenTree::Group(g)) = iter.peek() {
+                    result.extend(collect_pattern_idents(&g.stream()));
+                    // Don't consume — let the normal iteration handle it
+                }
+            }
+            // Detect match arm patterns: `Ok(v) =>` or `Err(e) =>`
+            // We look for `=>` and collect identifiers from the preceding pattern
+            TokenTree::Punct(p) if p.as_char() == '=' => {
+                if let Some(TokenTree::Punct(p2)) = iter.peek() {
+                    if p2.as_char() == '>' {
+                        // This is `=>`. The pattern was before this, already scanned.
+                        // We can't easily go back, so we handle this differently.
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    // Body
-    result.extend(transformed_body);
+    result
+}
 
-    // Wrap in a block
-    let block = proc_macro2::Group::new(Delimiter::Brace, result);
-    TokenStream::from(TokenTree::Group(block))
+/// Collect all identifiers used in a token stream.
+fn collect_identifiers(tokens: &TokenStream) -> std::collections::HashSet<String> {
+    let mut result = std::collections::HashSet::new();
+
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(ident) => {
+                result.insert(ident.to_string());
+            }
+            TokenTree::Group(g) => {
+                result.extend(collect_identifiers(&g.stream()));
+            }
+            _ => {}
+        }
+    }
+
+    result
+}
+
+/// Check if an identifier is a Rust keyword or common builtin that shouldn't
+/// be treated as a free variable.
+fn is_rust_keyword_or_builtin(s: &str) -> bool {
+    matches!(
+        s,
+        "if" | "else"
+            | "let"
+            | "mut"
+            | "fn"
+            | "return"
+            | "true"
+            | "false"
+            | "match"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "None"
+            | "move"
+            | "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "pub"
+            | "use"
+            | "mod"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "where"
+            | "for"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "as"
+            | "in"
+            | "ref"
+            | "type"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "dyn"
+            | "unsafe"
+            | "extern"
+            // Common method names and types that aren't free variables
+            | "clone"
+            | "into_keyed"
+            | "fold"
+            | "filter"
+            | "filter_map"
+            | "filter_not_in"
+            | "keys"
+            | "entries"
+            | "chain"
+            | "anti_join"
+            | "is_ok"
+            | "Default"
+            | "default"
+    )
+}
+
+/// Collect identifiers from a pattern (e.g., inside Ok(v), (a, b), etc.)
+fn collect_pattern_idents(tokens: &TokenStream) -> std::collections::HashSet<String> {
+    let mut result = std::collections::HashSet::new();
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(id) => {
+                let name = id.to_string();
+                if !is_rust_keyword_or_builtin(&name) && name != "_" && !name.starts_with('_') {
+                    result.insert(name);
+                }
+            }
+            TokenTree::Group(g) => {
+                result.extend(collect_pattern_idents(&g.stream()));
+            }
+            _ => {}
+        }
+    }
+    result
 }
 
 /// Consume a specific punctuation character from the iterator.
