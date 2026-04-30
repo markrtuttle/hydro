@@ -2,56 +2,50 @@
 
 ## What Has Been Proved
 
-### proof.rs (16 verified, 0 errors)
+### proof.rs (16 verified, 0 errors — fully verified by Verus)
 
-The abstract determinism theorem is **fully verified** by Verus. It proves:
+The abstract determinism theorem. Proves:
 
 > For any state machine that processes responses one at a time via `step()`,
 > maintaining per-key success/total count maps and an emitted set, the emitted
 > set after processing all input equals `{ k | success_count(all, k) >= min }`
 > regardless of how the input is partitioned into batches.
 
-This is a complete, machine-checked proof with no `assume(false)`.
+Complete, machine-checked proof. No `assume(false)`.
 
-### sliced_determinism.rs (quorum instantiation)
+### sliced_determinism.rs (no assume(false) — awaiting Verus verification)
 
-The generic framework and quorum instantiation prove:
+The generic framework and quorum instantiation. Contains:
 
-- **`lemma_quorum_invariant_init`**: The invariant holds for the initial state. (No assume.)
-- **`lemma_quorum_invariant_holds`**: If the tick preserves the invariant, then the
-  invariant holds after any sequence of batches. (No assume — but depends on tick preservation.)
-- **`quorum_determinism`**: If the invariant holds, determinism follows. (No assume — but
-  depends on invariant_holds.)
-- **`lemma_quorum_tick_preserves`**: One tick preserves the invariant. **`assume(false)` — NOT YET PROVED.**
+- **`quorum_step`**: Process one response (same logic as `step` in proof.rs).
+- **`quorum_tick`**: Process a batch by folding `quorum_step` over it.
+- **`quorum_invariant`**: Count maps track cumulative counts; emitted = ref_quorum.
+- **`lemma_quorum_step_preserves`**: One response preserves the invariant.
+- **`lemma_quorum_tick_preserves`**: One batch preserves the invariant (induction
+  over batch length, calling step_preserves for each element).
+- **`lemma_quorum_invariant_holds`**: Invariant holds after any sequence of batches.
+- **`quorum_determinism`**: For any two partitions of the same input, the emitted
+  sets are identical and equal `ref_quorum(all, min)`.
+
+No `assume(false)`. The proof is structurally complete and should verify in Verus.
+It has not yet been run through Verus (no Verus installation in this environment).
 
 ### bridge.rs
 
-Contains a more detailed proof sketch for tick preservation. Also uses `assume(false)`.
-
-## What Remains
-
-The single `assume(false)` in `lemma_quorum_tick_preserves` is the only gap.
-Everything else is either fully proved (proof.rs) or structurally complete
-pending this one lemma.
-
-The tick preservation lemma requires showing that the concrete tick function
-(fold/filter/anti_join over sequences) produces the same counts and emitted
-set as processing responses one at a time. The main technical challenge is
-reasoning about `Seq::filter` in Verus.
+Superseded by sliced_determinism.rs. Contains an older proof sketch with
+`assume(false)` that used `Seq::filter` in the concrete model.
 
 ## Proof Architecture
 
 ```
-proof.rs                    Abstract determinism (COMPLETE)
-  |                         State machine with count maps
-  |                         16 verified, 0 errors
-  |
+proof.rs                    Abstract determinism (VERIFIED)
+                            16 verified, 0 errors
+
 sliced_determinism.rs       Generic pattern + quorum instantiation
-  |                         Framework: COMPLETE
-  |                         Quorum tick preservation: assume(false)
-  |
-bridge.rs                   Detailed proof sketch for tick preservation
-                            assume(false) with case analysis
+                            No assume(false)
+                            Awaiting Verus verification
+
+bridge.rs                   Older sketch (superseded)
 ```
 
 ## Extractor Tool
