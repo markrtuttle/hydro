@@ -47,7 +47,7 @@ gap: extract
 	@echo "LEFT SIDE: What the actual code does (extracted from sliced! body)"
 	@echo "----------------------------------------------------------------"
 	@echo
-	@sed -n '/fn __sliced_tick_body_1/,/^[[:space:]]*}/p' $(OUTPUT) | head -60
+	@awk '/fn __sliced_tick_body_1/,/\(__body_result, not_all, min_but_not_max\)/' $(OUTPUT)
 	@echo
 	@echo "----------------------------------------------------------------"
 	@echo "RIGHT SIDE: What the proof reasons about (Verus spec)"

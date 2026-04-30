@@ -20,9 +20,11 @@ pub fn collect_quorum_with_response<
             new_inputs: _,
             mut not_all: Stream<_, _, Bounded, Order>,
             mut min_but_not_max: Stream<K, _, Bounded, NoOrder>,
-            max: _,
-            min: _,
+            max: &_,
+            min: &_,
         ) -> (_, not_all, min_but_not_max) {
+            let max = *max;
+            let min = *min;
             let __body_result = {
                 let current_responses = not_all.chain(new_inputs);
                 let count_per_key = current_responses
@@ -74,8 +76,8 @@ pub fn collect_quorum_with_response<
             responses.clone(),
             Default::default(),
             Default::default(),
-            max,
-            min,
+            &max,
+            &min,
         );
         __result
     };
@@ -105,9 +107,11 @@ pub fn collect_quorum<
             new_inputs: _,
             mut not_all: Stream<_, _, Bounded, Order>,
             mut min_but_not_max: Stream<K, _, Bounded, NoOrder>,
-            max: _,
-            min: _,
+            max: &_,
+            min: &_,
         ) -> (_, not_all, min_but_not_max) {
+            let max = *max;
+            let min = *min;
             let __body_result = {
                 let current_responses = not_all.chain(new_inputs);
                 let count_per_key = current_responses
@@ -149,8 +153,8 @@ pub fn collect_quorum<
             responses.clone(),
             Default::default(),
             Default::default(),
-            max,
-            min,
+            &max,
+            &min,
         );
         __result
     };
