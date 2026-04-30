@@ -1,67 +1,86 @@
-# Verus Extractor & Quorum Determinism Proof
+# Verus Extractor & Sliced! Determinism Proofs
 
-This directory contains two things:
+This directory contains:
 
-1. A `syn`-based source transformer that expands Hydro macros into plain Rust
-2. A Verus proof that the Hydro quorum function is deterministic
+1. A `syn`-based source transformer that lambda-lifts `sliced!` bodies into explicit functions
+2. A generic proof framework for proving `sliced!` bodies are deterministic
+3. A quorum instantiation as the driving example
 
-## Running the Verus Proof
+## Proof Architecture
 
-Install Verus from https://github.com/verus-lang/verus/releases/latest and ensure `verus` is on your PATH.
+The proof has three layers:
+
+### Layer 1: Abstract determinism (`verification/proof.rs`)
+
+An abstract proof that *any* state machine with the right invariant is deterministic.
+Models a generic `step`/`run_seq` state machine and proves that the emitted set
+depends only on the cumulative input, not on how it's batched.
 
 ```bash
 verus verus_extractor/verification/proof.rs
+# Expected: verification results:: 16 verified, 0 errors
 ```
 
-Expected output:
+### Layer 2: Generic sliced! determinism pattern (`verification/sliced_determinism.rs`)
 
-```
-verification results:: 16 verified, 0 errors
-```
+Documents the proof pattern for any `sliced!` body:
+
+1. **Define a reference function** `ref_fn(all_input) -> Output` that computes the
+   correct output from the cumulative input (independent of batching).
+2. **Model the tick** as a spec function `tick(batch, state) -> (output, new_state)`.
+3. **Define a state invariant** relating carried state and cumulative output to
+   `ref_fn(all_so_far)`.
+4. **Prove the invariant is preserved** by each tick.
+5. **Determinism follows**: cumulative output = `ref_fn(all)` for any batching.
+
+The quorum example is instantiated here as a worked example.
+
+### Layer 3: Bridge to actual code (`verification/bridge.rs`)
+
+Connects the concrete `sliced!` body (operating on Hydro Streams) to the
+spec-level tick model. This is where the lambda-lifted extracted code is useful:
+it makes the data flow explicit so the correspondence is visible.
 
 ## Running the Extractor
 
-The extractor expands `sliced!`, `q!`, `nondet!`, and `manual_proof!` macros from Hydro source into plain Rust.
+The extractor lambda-lifts `sliced!` bodies, expanding `sliced!`, `q!`, `nondet!`,
+and `manual_proof!` macros. Free variables are passed by shared reference (`&T`)
+to ensure the compiler rejects any mutation (which would be silently lost).
 
 ```bash
 cargo run --package verus_extractor -- hydro_std/src/quorum.rs verus_extractor/output/quorum_extracted.rs
 ```
 
-This produces `quorum_extracted.rs` with the Hydro macros expanded but standard Rust left intact.
+## How to Prove a New sliced! Body is Deterministic
 
-## What the Proof Covers
+Follow the pattern in `sliced_determinism.rs`:
 
-The proof in `verification/proof.rs` establishes the **determinism theorem** for the Hydro `collect_quorum` function:
+1. **Extract** the `sliced!` body using the extractor to see the data flow.
+2. **Identify the reference function**: what should the cumulative output be,
+   as a pure function of all input seen so far? For quorum, this is
+   `{ k | success_count(all, k) >= min }`.
+3. **Model the tick state**: what does the `sliced!` body carry across ticks?
+   For quorum: `not_all` (responses for keys below max) and `min_but_not_max`.
+4. **Write the invariant**: relate the carried state and cumulative output to
+   the reference function applied to all input so far.
+5. **Prove tick preservation**: show one tick maintains the invariant.
+   This is the domain-specific work — it requires understanding why the
+   `sliced!` body's logic is correct.
+6. **Determinism is free**: once the invariant holds, determinism follows
+   from the generic argument (Step 4 in the proof file).
 
-> For any input sequence of responses where each key has at most `max` total responses, and any two partitions of that sequence into batches, the set of keys that reach quorum is identical and equals `{k | success_count(all, k) >= min}`.
+## Key Insight: Bounded Responses Precondition
 
-The proof models the quorum state machine using per-key count maps (`Map<int, nat>`) rather than sequence filtering. It maintains an invariant across response processing steps:
+The quorum function is only deterministic under the precondition that each key
+has at most `max` total responses. Without this, different batch partitions can
+produce different results. This reflects real-world usage where `max` is the
+number of replicas and each request gets exactly one response per replica.
 
-- Keys below `max` total responses have their cumulative success and total counts tracked in the maps
-- Keys at `max` total responses have been removed from the maps
-- The emitted set equals the reference function at every point
+## What Remains
 
-Key lemmas:
-- `l_tc_push` / `l_sc_push`: counting unfolds correctly for `push`
-- `lemma_gz_insert_other` / `lemma_gz_remove_other`: map operations don't affect other keys
-- `ls`: the invariant is preserved when processing one response
-- `lr`: the invariant is preserved when processing a sequence of responses
-- `lb`: the invariant holds after processing any sequence of batches
-
-An important discovery during the proof: the quorum function is only deterministic under the precondition that each key has at most `max` total responses (`bounded_responses`). Without this, different batch partitions can produce different results. This reflects the real-world usage where `max` is the number of replicas and each request gets exactly one response per replica.
-
-The proof avoids `Seq::filter` in the state model because the Z3 SMT solver cannot reason about nested filter applications on sequences. The count-based map model is equivalent but SMT-friendly.
-
-## What Needs to Be Done Next
-
-The proof verifies a hand-written model (`cstp`/`crn`/`crb` in `proof.rs`) that captures the semantics of the quorum logic. The connection to the actual Hydro code (`hydro_std/src/quorum.rs` → `output/quorum_extracted.rs`) is not yet formalized.
-
-To close this gap, the approach would be:
-
-1. **Define Verus specs for the dataflow operators** used in the extracted code: `chain` (sequence concatenation), `into_keyed` + `fold` (per-key aggregation), `anti_join` (remove elements whose key is in another set), `filter_not_in` (remove elements present in another stream), and `filter_map`.
-
-2. **Prove a refinement**: show that the extracted tick body — which combines `chain`, `fold`, `anti_join`, and `filter_not_in` — computes the same per-key counts and emitted set as the `cstp`/`crn` functions in the proof. This is a simulation argument: for each step of the extracted code, the count-based model takes a corresponding step that maintains the same observable state.
-
-3. **Automate in CI**: run the extractor on `quorum.rs`, then run Verus on both the model proof and the refinement proof. If either fails, the CI step fails.
-
-The refinement proof is the main remaining work. The dataflow operator specs should be straightforward (they're standard set/multiset operations), but the simulation argument requires showing that the Hydro operators compose in a way that matches the step-by-step count updates in `cstp`.
+The tick preservation lemma (`lemma_quorum_tick_preserves`) has a detailed proof
+sketch but uses `assume(false)`. The main technical challenge is reasoning about
+`Seq::filter` in Verus — showing that counts over filtered sequences equal counts
+over the original for keys matching the filter predicate. The abstract proof
+(proof.rs) avoids this by using count-based maps instead of filtered sequences,
+which is more SMT-friendly.
