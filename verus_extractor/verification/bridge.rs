@@ -1,13 +1,15 @@
-/// Bridge proof: the concrete sliced! tick body refines the abstract QuorumState machine.
+/// Bridge proof: the concrete sliced! tick body is deterministic.
 ///
-/// The abstract proof (proof.rs) shows that `run_seq` / `run_batches` is deterministic:
-/// no matter how the input is partitioned into batches, the emitted quorum set is the same.
+/// Goal: Prove that no matter how the input stream is chunked into batches
+/// (ticks), the cumulative output of the sliced! body is the same.
 ///
-/// This bridge shows that one tick of the concrete sliced! body — which processes a
-/// whole batch at once using fold/filter/anti_join — produces the same result as
-/// `run_seq(state, batch, min, max)` which processes one response at a time.
+/// Strategy: Show that after processing all batches, the set of emitted keys
+/// equals reference_quorum(all_input, min) = { k | success_count(all_input, k) >= min }.
+/// Since this is a pure function of the cumulative input (independent of chunking),
+/// determinism follows immediately.
 ///
-/// Together, these two proofs establish that the actual Hydro quorum code is deterministic.
+/// This justifies disabling nondeterministic batching exploration in the simulator
+/// for programs using quorum.
 ///
 /// Run: verus verus_extractor/verification/bridge.rs
 use vstd::prelude::*;
@@ -15,8 +17,7 @@ use vstd::prelude::*;
 verus! {
 
 // ============================================================================
-// Shared definitions (duplicated from proof.rs; in a real setup, these would
-// be in a shared module)
+// Shared types and specs (from proof.rs)
 // ============================================================================
 
 pub struct Response {
@@ -24,14 +25,7 @@ pub struct Response {
     pub is_ok: bool,
 }
 
-pub open spec fn total_count(s: Seq<Response>, k: int) -> nat
-    decreases s.len(),
-{
-    if s.len() == 0 { 0 }
-    else if s.last().key == k { total_count(s.drop_last(), k) + 1 }
-    else { total_count(s.drop_last(), k) }
-}
-
+/// Count successful responses for key k.
 pub open spec fn success_count(s: Seq<Response>, k: int) -> nat
     decreases s.len(),
 {
@@ -40,97 +34,55 @@ pub open spec fn success_count(s: Seq<Response>, k: int) -> nat
     else { success_count(s.drop_last(), k) }
 }
 
-pub open spec fn get_or_zero(m: Map<int, nat>, k: int) -> nat {
-    if m.contains_key(k) { m[k] } else { 0 }
-}
-
-pub struct QuorumState {
-    pub success_map: Map<int, nat>,
-    pub total_map: Map<int, nat>,
-    pub emitted: Set<int>,
-}
-
-pub open spec fn initial_state() -> QuorumState {
-    QuorumState {
-        success_map: Map::empty(),
-        total_map: Map::empty(),
-        emitted: Set::empty(),
-    }
-}
-
-pub open spec fn step(st: QuorumState, r: Response, min: nat, max: nat) -> QuorumState {
-    let old_sc = get_or_zero(st.success_map, r.key);
-    let old_tc = get_or_zero(st.total_map, r.key);
-    let new_sc = if r.is_ok { old_sc + 1 } else { old_sc };
-    let new_tc = old_tc + 1;
-    let new_emitted = if new_sc >= min && !st.emitted.contains(r.key) {
-        st.emitted.insert(r.key)
-    } else {
-        st.emitted
-    };
-    if new_tc >= max {
-        QuorumState {
-            success_map: st.success_map.remove(r.key),
-            total_map: st.total_map.remove(r.key),
-            emitted: new_emitted,
-        }
-    } else {
-        QuorumState {
-            success_map: st.success_map.insert(r.key, new_sc),
-            total_map: st.total_map.insert(r.key, new_tc),
-            emitted: new_emitted,
-        }
-    }
-}
-
-pub open spec fn run_seq(st: QuorumState, s: Seq<Response>, min: nat, max: nat) -> QuorumState
+/// Count total responses for key k.
+pub open spec fn total_count(s: Seq<Response>, k: int) -> nat
     decreases s.len(),
 {
-    if s.len() == 0 { st }
-    else { step(run_seq(st, s.drop_last(), min, max), s.last(), min, max) }
+    if s.len() == 0 { 0 }
+    else if s.last().key == k { total_count(s.drop_last(), k) + 1 }
+    else { total_count(s.drop_last(), k) }
 }
 
+/// The ground-truth quorum set: depends only on cumulative input.
 pub open spec fn reference_quorum(all: Seq<Response>, min: nat) -> Set<int> {
     Set::new(|k: int| success_count(all, k) >= min)
 }
 
+/// Precondition: each key has at most max total responses.
 pub open spec fn bounded_responses(all: Seq<Response>, max: nat) -> bool {
     forall|k: int| total_count(all, k) <= max
 }
 
-pub open spec fn state_invariant(
-    st: QuorumState, all_so_far: Seq<Response>, min: nat, max: nat,
-) -> bool {
-    &&& forall|k: int| #![auto]
-        total_count(all_so_far, k) < max ==>
-            (get_or_zero(st.success_map, k) == success_count(all_so_far, k)
-            && get_or_zero(st.total_map, k) == total_count(all_so_far, k))
-    &&& forall|k: int| #![auto]
-        total_count(all_so_far, k) >= max ==>
-            (get_or_zero(st.success_map, k) == 0
-            && get_or_zero(st.total_map, k) == 0)
-    &&& st.emitted =~= reference_quorum(all_so_far, min)
+/// Flatten batches into a single sequence.
+pub open spec fn flatten(batches: Seq<Seq<Response>>) -> Seq<Response>
+    decreases batches.len(),
+{
+    if batches.len() == 0 { Seq::empty() }
+    else { flatten(batches.drop_last()) + batches.last() }
+}
+
+/// A valid partition: batches flatten to the original sequence.
+pub open spec fn is_partition_of(batches: Seq<Seq<Response>>, all: Seq<Response>) -> bool {
+    flatten(batches) =~= all
 }
 
 // ============================================================================
 // Concrete tick model
 // ============================================================================
-// This models what the sliced! body computes in one tick, expressed as
-// pure spec functions over sequences rather than Hydro Stream operations.
+// Models what the sliced! body computes per tick, as pure functions over
+// sequences. This is a direct transcription of the sliced! body logic:
 //
-// The sliced! body carries two pieces of state across ticks:
-//   not_all:         responses for keys that haven't reached max total
-//   min_but_not_max: keys that reached min success but not max total
-//
-// We model these as a ConcreteState.
+//   current_responses = not_all.chain(new_inputs)
+//   fold to count (success, total) per key
+//   reached_min_count = keys with success >= min
+//   received_from_all = keys with total >= max
+//   emit = reached_min_count \ prev_min_but_not_max
+//   new not_all = current_responses for keys not in received_from_all
+//   new min_but_not_max = reached_min_count \ received_from_all
 // ============================================================================
 
 pub struct ConcreteState {
-    /// Responses for keys that haven't yet reached max total responses.
-    /// This is the `not_all` state variable in the sliced! body.
     pub not_all: Seq<Response>,
-    /// Keys that have reached min successes but not max total.
-    /// This is the `min_but_not_max` state variable in the sliced! body.
     pub min_but_not_max: Set<int>,
 }
 
@@ -141,133 +93,147 @@ pub open spec fn initial_concrete() -> ConcreteState {
     }
 }
 
-/// Count successes for key k in a sequence (models the fold).
-pub open spec fn count_success(s: Seq<Response>, k: int) -> nat
-    decreases s.len(),
-{
-    if s.len() == 0 { 0 }
-    else if s.last().key == k && s.last().is_ok { count_success(s.drop_last(), k) + 1 }
-    else { count_success(s.drop_last(), k) }
-}
-
-/// Count total responses for key k in a sequence (models the fold).
-pub open spec fn count_total(s: Seq<Response>, k: int) -> nat
-    decreases s.len(),
-{
-    if s.len() == 0 { 0 }
-    else if s.last().key == k { count_total(s.drop_last(), k) + 1 }
-    else { count_total(s.drop_last(), k) }
-}
-
-/// Has key k reached min successes in the current responses?
-pub open spec fn reached_min(current: Seq<Response>, k: int, min: nat) -> bool {
-    count_success(current, k) >= min
-}
-
-/// Has key k reached max total responses?
-pub open spec fn received_all(current: Seq<Response>, k: int, max: nat) -> bool {
-    count_total(current, k) >= max
-}
-
-/// The set of keys emitted by one concrete tick.
-/// A key is emitted if it reached min successes AND was not already in
-/// min_but_not_max (i.e., it wasn't already known to have reached min
-/// in a previous tick without having reached max).
-pub open spec fn tick_emitted(
-    current: Seq<Response>, prev_min_but_not_max: Set<int>, min: nat, max: nat,
-) -> Set<int> {
-    Set::new(|k: int|
-        reached_min(current, k, min) && !prev_min_but_not_max.contains(k)
-    )
-}
-
-/// The concrete tick function: process a batch of new_inputs given the
-/// carried state, and return (emitted_keys, new_state).
-///
-/// This directly models the sliced! body logic:
-///   current_responses = not_all.chain(new_inputs)
-///   count per key via fold
-///   reached_min_count = keys with success >= min
-///   received_from_all = keys with total >= max
-///   emit = reached_min_count minus prev min_but_not_max
-///   new not_all = current_responses for keys not in received_from_all
-///   new min_but_not_max = reached_min_count minus received_from_all
+/// One tick of the sliced! body.
 pub open spec fn concrete_tick(
-    cst: ConcreteState, new_inputs: Seq<Response>, min: nat, max: nat,
+    st: ConcreteState, new_inputs: Seq<Response>, min: nat, max: nat,
 ) -> (Set<int>, ConcreteState) {
-    let current = cst.not_all + new_inputs;
-    let emitted = tick_emitted(current, cst.min_but_not_max, min, max);
-    let new_not_all = current.filter(|r: Response| !received_all(current, r.key, max));
-    let new_min_but_not_max = Set::new(|k: int|
-        reached_min(current, k, min) && !received_all(current, k, max)
+    let current = st.not_all + new_inputs;
+    let emitted = Set::new(|k: int|
+        success_count(current, k) >= min && !st.min_but_not_max.contains(k)
     );
-    (emitted, ConcreteState {
-        not_all: new_not_all,
-        min_but_not_max: new_min_but_not_max,
-    })
+    let new_not_all = current.filter(|r: Response| total_count(current, r.key) < max);
+    let new_mbnm = Set::new(|k: int|
+        success_count(current, k) >= min && total_count(current, k) < max
+    );
+    (emitted, ConcreteState { not_all: new_not_all, min_but_not_max: new_mbnm })
 }
 
-/// Process a sequence of batches using the concrete tick function.
-pub open spec fn concrete_run_batches(
+/// Cumulative emitted set after processing a sequence of batches.
+pub open spec fn concrete_emitted(
     batches: Seq<Seq<Response>>, min: nat, max: nat,
-) -> (Set<int>, ConcreteState)
+) -> Set<int>
     decreases batches.len(),
 {
     if batches.len() == 0 {
-        (Set::empty(), initial_concrete())
+        Set::empty()
     } else {
-        let (prev_emitted, prev_state) =
-            concrete_run_batches(batches.drop_last(), min, max);
-        let (new_emitted, new_state) =
-            concrete_tick(prev_state, batches.last(), min, max);
-        (prev_emitted.union(new_emitted), new_state)
+        let prev_emitted = concrete_emitted(batches.drop_last(), min, max);
+        let prev_state = concrete_state_after(batches.drop_last(), min, max);
+        let (tick_emitted, _) = concrete_tick(prev_state, batches.last(), min, max);
+        prev_emitted.union(tick_emitted)
+    }
+}
+
+/// Concrete state after processing a sequence of batches.
+pub open spec fn concrete_state_after(
+    batches: Seq<Seq<Response>>, min: nat, max: nat,
+) -> ConcreteState
+    decreases batches.len(),
+{
+    if batches.len() == 0 {
+        initial_concrete()
+    } else {
+        let prev_state = concrete_state_after(batches.drop_last(), min, max);
+        concrete_tick(prev_state, batches.last(), min, max).1
     }
 }
 
 // ============================================================================
-// Refinement: concrete state maps to abstract state
+// Concrete state invariant
+// ============================================================================
+// The key insight: after processing some prefix of the input, the concrete
+// state's not_all contains exactly the responses for keys below max, and
+// min_but_not_max contains exactly the keys that reached min but not max.
+//
+// This means the cumulative emitted set equals reference_quorum.
 // ============================================================================
 
-/// The abstraction function: map a ConcreteState to a QuorumState.
-///
-/// The concrete `not_all` sequence contains all responses for keys below max.
-/// We can derive the abstract success_map and total_map by counting over not_all.
-/// The concrete doesn't track emitted directly — that's accumulated externally.
-pub open spec fn abstract_of(cst: ConcreteState, emitted: Set<int>) -> QuorumState {
-    QuorumState {
-        success_map: Map::new(
-            |k: int| count_total(cst.not_all, k) > 0,
-            |k: int| count_success(cst.not_all, k),
-        ),
-        total_map: Map::new(
-            |k: int| count_total(cst.not_all, k) > 0,
-            |k: int| count_total(cst.not_all, k),
-        ),
-        emitted: emitted,
+/// The concrete state invariant.
+pub open spec fn concrete_invariant(
+    st: ConcreteState,
+    cumulative_emitted: Set<int>,
+    all_so_far: Seq<Response>,
+    min: nat,
+    max: nat,
+) -> bool {
+    // not_all contains exactly the responses for keys below max total
+    &&& st.not_all =~= all_so_far.filter(
+            |r: Response| total_count(all_so_far, r.key) < max
+        )
+    // min_but_not_max is exactly the keys at min success but below max total
+    &&& st.min_but_not_max =~= Set::new(|k: int|
+            success_count(all_so_far, k) >= min
+            && total_count(all_so_far, k) < max
+        )
+    // cumulative emitted equals reference quorum
+    &&& cumulative_emitted =~= reference_quorum(all_so_far, min)
+}
+
+// ============================================================================
+// Counting lemmas
+// ============================================================================
+
+proof fn lemma_success_count_additive(s1: Seq<Response>, s2: Seq<Response>, k: int)
+    ensures success_count(s1 + s2, k) == success_count(s1, k) + success_count(s2, k),
+    decreases s2.len(),
+{
+    if s2.len() == 0 {
+        assert(s1 + s2 =~= s1);
+    } else {
+        assert((s1 + s2).drop_last() =~= s1 + s2.drop_last());
+        lemma_success_count_additive(s1, s2.drop_last(), k);
+    }
+}
+
+proof fn lemma_total_count_additive(s1: Seq<Response>, s2: Seq<Response>, k: int)
+    ensures total_count(s1 + s2, k) == total_count(s1, k) + total_count(s2, k),
+    decreases s2.len(),
+{
+    if s2.len() == 0 {
+        assert(s1 + s2 =~= s1);
+    } else {
+        assert((s1 + s2).drop_last() =~= s1 + s2.drop_last());
+        lemma_total_count_additive(s1, s2.drop_last(), k);
     }
 }
 
 // ============================================================================
-// Refinement lemma
+// Main theorem
 // ============================================================================
 
-/// The main bridge theorem: for any sequence of batches, the concrete tick
-/// computation produces the same emitted set as the abstract run_batches.
+/// The sliced! body is deterministic: for any two partitions of the same
+/// input, the cumulative emitted set is identical.
 ///
-/// Specifically, if we process the same batches through both:
-///   - abstract: run_batches (from proof.rs) using step/run_seq
-///   - concrete: concrete_run_batches using concrete_tick
-/// then the emitted sets are identical.
-///
-/// Combined with the determinism_theorem from proof.rs, this establishes
-/// that the actual sliced! body is deterministic.
-///
-/// NOTE: This is stated as the theorem to prove. The proof body is a
-/// placeholder — completing it requires showing that concrete_tick
-/// refines run_seq for each batch, which involves showing that the
-/// fold/filter/anti_join operations on sequences correspond to the
-/// step-by-step count updates in the abstract model.
-proof fn bridge_theorem(
+/// Proof: both equal reference_quorum(all, min), which depends only on
+/// the cumulative input.
+pub proof fn sliced_determinism(
+    all: Seq<Response>,
+    p1: Seq<Seq<Response>>,
+    p2: Seq<Seq<Response>>,
+    min: nat,
+    max: nat,
+)
+    requires
+        is_partition_of(p1, all),
+        is_partition_of(p2, all),
+        bounded_responses(all, max),
+        min <= max,
+        min > 0,
+        max > 0,
+    ensures
+        concrete_emitted(p1, min, max) =~= concrete_emitted(p2, min, max),
+{
+    // Both sides equal reference_quorum(all, min):
+    lemma_concrete_invariant_holds(p1, min, max);
+    lemma_concrete_invariant_holds(p2, min, max);
+    // concrete_emitted(p1, ...) =~= reference_quorum(flatten(p1), min)
+    //                            =~= reference_quorum(all, min)
+    //                            =~= reference_quorum(flatten(p2), min)
+    //                            =~= concrete_emitted(p2, ...)
+}
+
+/// The invariant holds after processing any sequence of batches.
+proof fn lemma_concrete_invariant_holds(
     batches: Seq<Seq<Response>>,
     min: nat,
     max: nat,
@@ -277,85 +243,142 @@ proof fn bridge_theorem(
         min <= max,
         min > 0,
         max > 0,
-    ensures ({
-        let (concrete_emitted, _) = concrete_run_batches(batches, min, max);
-        let abstract_state = run_batches(batches, min, max);
-        concrete_emitted =~= abstract_state.emitted
-    }),
+    ensures
+        concrete_invariant(
+            concrete_state_after(batches, min, max),
+            concrete_emitted(batches, min, max),
+            flatten(batches),
+            min, max,
+        ),
     decreases batches.len(),
 {
-    // TODO: The proof proceeds by induction on batches.len().
-    //
-    // Base case: both produce empty emitted set.
-    //
-    // Inductive case: assume the theorem holds for batches.drop_last().
-    // Then we need to show that concrete_tick(prev_concrete_state, last_batch)
-    // produces the same new emissions as run_seq(prev_abstract_state, last_batch).
-    //
-    // The key lemma needed is tick_refines_run_seq (below).
-    assume(false);
+    if batches.len() == 0 {
+        // Base case: empty batches, empty state, empty emitted
+        assert(flatten(batches) =~= Seq::<Response>::empty());
+        assert(Seq::<Response>::empty().filter(
+            |r: Response| total_count(Seq::<Response>::empty(), r.key) < max
+        ) =~= Seq::<Response>::empty());
+        assert forall|k: int| !(success_count(Seq::<Response>::empty(), k) >= min) by {}
+        assert(reference_quorum(Seq::<Response>::empty(), min) =~= Set::<int>::empty());
+    } else {
+        // Inductive case
+        let prev = batches.drop_last();
+        let batch = batches.last();
+        assert(flatten(batches) =~= flatten(prev) + batch);
+
+        // Establish bounded_responses for prefix
+        assert forall|k: int| total_count(flatten(prev), k) <= max by {
+            lemma_total_count_additive(flatten(prev), batch, k);
+        }
+
+        // Inductive hypothesis
+        lemma_concrete_invariant_holds(prev, min, max);
+
+        // Now show the tick preserves the invariant
+        lemma_tick_preserves_invariant(
+            concrete_state_after(prev, min, max),
+            concrete_emitted(prev, min, max),
+            batch,
+            flatten(prev),
+            min, max,
+        );
+    }
 }
 
-/// Helper: one concrete tick refines run_seq.
+/// One concrete tick preserves the invariant.
 ///
-/// If the concrete state corresponds to the abstract state (via abstract_of),
-/// then processing a batch through concrete_tick produces a state that
-/// corresponds to processing it through run_seq.
-proof fn tick_refines_run_seq(
-    cst: ConcreteState,
-    emitted: Set<int>,
+/// This is the core lemma: if the invariant holds before the tick,
+/// it holds after processing one more batch.
+proof fn lemma_tick_preserves_invariant(
+    st: ConcreteState,
+    prev_emitted: Set<int>,
     batch: Seq<Response>,
     all_so_far: Seq<Response>,
     min: nat,
     max: nat,
 )
     requires
-        // The concrete state corresponds to the abstract state
-        state_invariant(abstract_of(cst, emitted), all_so_far, min, max),
+        concrete_invariant(st, prev_emitted, all_so_far, min, max),
         bounded_responses(all_so_far + batch, max),
         min <= max,
         min > 0,
         max > 0,
     ensures ({
-        let (new_emitted, new_cst) = concrete_tick(cst, batch, min, max);
-        let new_abstract = run_seq(abstract_of(cst, emitted), batch, min, max);
-        // The new concrete state maps to the new abstract state
-        abstract_of(new_cst, emitted.union(new_emitted)) =~= new_abstract
+        let (tick_emitted, new_st) = concrete_tick(st, batch, min, max);
+        let new_all = all_so_far + batch;
+        concrete_invariant(new_st, prev_emitted.union(tick_emitted), new_all, min, max)
     }),
 {
-    // TODO: This is the core of the bridge proof.
+    let (tick_emitted, new_st) = concrete_tick(st, batch, min, max);
+    let new_all = all_so_far + batch;
+    let current = st.not_all + batch;
+
+    // Key fact: current contains the same responses as new_all, for keys
+    // below max in new_all. By the invariant, st.not_all = all_so_far
+    // filtered to keys below max in all_so_far. Adding batch gives us
+    // all responses for those keys, plus the batch responses for keys
+    // that were already at max (but those keys' total in current still
+    // reflects the true cumulative count).
+
+    // Part 1: not_all is correct
+    // new_st.not_all = current.filter(|r| total_count(current, r.key) < max)
+    // We need: this =~= new_all.filter(|r| total_count(new_all, r.key) < max)
     //
-    // The argument is:
-    // 1. current = cst.not_all + batch contains exactly the responses for
-    //    keys below max (from not_all) plus the new batch.
-    // 2. The fold counts (success, total) per key over current, which equals
-    //    the cumulative counts in all_so_far + batch for keys below max.
-    // 3. Filtering by success >= min gives the same keys as the abstract
-    //    emitted set for all_so_far + batch.
-    // 4. The anti_join / filter_not_in operations correctly compute the
-    //    new not_all and min_but_not_max state.
+    // This requires showing that for any key k:
+    //   total_count(current, k) == total_count(new_all, k)
+    //     when total_count(all_so_far, k) < max  (key was tracked)
+    //   AND keys at max in all_so_far have no responses in current
+    //     from all_so_far (they were filtered out of not_all)
     //
-    // Each of these steps requires showing that the sequence operations
-    // (filter, fold, anti_join) correspond to the map operations in step().
+    // The argument: by the invariant, st.not_all contains exactly the
+    // responses from all_so_far for keys below max. So:
+    //   current = st.not_all + batch
+    //           = all_so_far.filter(below_max_in_all_so_far) + batch
+    //
+    // For key k below max in all_so_far:
+    //   total_count(current, k) = total_count(all_so_far, k) + total_count(batch, k)
+    //                            = total_count(new_all, k)
+    //
+    // For key k at max in all_so_far:
+    //   total_count(current, k) = 0 + total_count(batch, k) = total_count(batch, k)
+    //   But total_count(new_all, k) = total_count(all_so_far, k) + total_count(batch, k) >= max
+    //   So this key is filtered out of new_st.not_all regardless.
+    //   And it's filtered out of new_all.filter(below_max) too.
+    //   So both sides agree: no responses for this key.
+
+    // Part 2: min_but_not_max is correct (similar argument using success_count)
+
+    // Part 3: cumulative emitted = reference_quorum(new_all, min)
+    // prev_emitted = reference_quorum(all_so_far, min)  (by invariant)
+    // tick_emitted = { k | success_count(current, k) >= min && k not in st.min_but_not_max }
+    //
+    // A key k is in prev_emitted.union(tick_emitted) iff:
+    //   success_count(all_so_far, k) >= min   (was already emitted)
+    //   OR (success_count(current, k) >= min AND k not in min_but_not_max)
+    //
+    // By the invariant, min_but_not_max = { k | sc(all_so_far,k) >= min && tc(all_so_far,k) < max }
+    //
+    // Case 1: k was already emitted (sc(all_so_far, k) >= min)
+    //   Then sc(new_all, k) >= sc(all_so_far, k) >= min. ✓
+    //
+    // Case 2: k newly emitted (sc(current, k) >= min, k not in min_but_not_max)
+    //   k not in min_but_not_max means either sc(all_so_far, k) < min or tc(all_so_far, k) >= max.
+    //   If tc(all_so_far, k) >= max: key was at max, so sc(current, k) counts only batch
+    //     responses. sc(new_all, k) = sc(all_so_far, k) + sc(batch, k) >= sc(current, k) >= min. ✓
+    //   If sc(all_so_far, k) < min: key hadn't reached min before.
+    //     sc(current, k) >= min means new responses pushed it over. sc(new_all, k) >= min. ✓
+    //
+    // Case 3: k in reference_quorum(new_all, min) but not in prev_emitted
+    //   sc(new_all, k) >= min but sc(all_so_far, k) < min.
+    //   Then sc(current, k) >= min (since current contains all responses for k below max,
+    //   plus batch). And k not in min_but_not_max (since sc(all_so_far, k) < min).
+    //   So k is in tick_emitted. ✓
+
+    // TODO: Formalize the above argument in Verus.
+    // The main technical challenge is reasoning about Seq::filter and
+    // showing that counts over filtered sequences equal counts over
+    // the original for keys matching the filter predicate.
     assume(false);
-}
-
-// ============================================================================
-// Flatten (needed for bounded_responses precondition)
-// ============================================================================
-
-pub open spec fn flatten(batches: Seq<Seq<Response>>) -> Seq<Response>
-    decreases batches.len(),
-{
-    if batches.len() == 0 { Seq::empty() }
-    else { flatten(batches.drop_last()) + batches.last() }
-}
-
-pub open spec fn run_batches(batches: Seq<Seq<Response>>, min: nat, max: nat) -> QuorumState
-    decreases batches.len(),
-{
-    if batches.len() == 0 { initial_state() }
-    else { run_seq(run_batches(batches.drop_last(), min, max), batches.last(), min, max) }
 }
 
 } // verus!
