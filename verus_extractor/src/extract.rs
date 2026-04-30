@@ -246,6 +246,16 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
         .into_iter()
         .collect();
 
+    // Warn if any free variable appears to be mutated in the body
+    let mutated = check_syntactic_mutation(&transformed_body, &free_vars);
+    for name in &mutated {
+        eprintln!(
+            "warning: free variable `{}` appears to be mutated in sliced! body; \
+             mutations to free variables are not propagated back to the caller",
+            name
+        );
+    }
+
     // Generate unique function name
     let counter = SLICED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let fn_name = format_ident!("__sliced_tick_body_{}", counter);
@@ -276,7 +286,7 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
         .iter()
         .map(|name| {
             let id = format_ident!("{}", name);
-            quote! { #id: _ }
+            quote! { #id: &_ }
         })
         .collect();
 
@@ -293,10 +303,20 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
         .chain(free_params.iter())
         .collect();
 
+    // Generate dereference bindings for free variables so the body can use them by value
+    let free_deref_bindings: Vec<TokenStream> = free_vars
+        .iter()
+        .map(|name| {
+            let id = format_ident!("{}", name);
+            quote! { let #id = *#id; }
+        })
+        .collect();
+
     let tick_fn = if states.is_empty() {
         quote! {
             /* Extracted tick body function */
             fn #fn_name(#(#all_params),*) -> _ {
+                #(#free_deref_bindings)*
                 #transformed_body
             }
         }
@@ -304,6 +324,7 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
         quote! {
             /* Extracted tick body function */
             fn #fn_name(#(#all_params),*) -> (_, #(#state_return_idents),*) {
+                #(#free_deref_bindings)*
                 let __body_result = { #transformed_body };
                 (__body_result, #(#state_return_idents),*)
             }
@@ -332,7 +353,7 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
         .iter()
         .map(|name| {
             let id = format_ident!("{}", name);
-            quote! { #id }
+            quote! { &#id }
         })
         .collect();
 
@@ -365,6 +386,99 @@ fn expand_sliced(tokens: TokenStream) -> TokenStream {
     };
 
     call_site
+}
+
+/// Check if any free variable appears to be syntactically mutated in the body.
+///
+/// Looks for patterns like:
+/// - `var = ...` (assignment)
+/// - `var += ...`, `var -= ...`, etc. (compound assignment)
+/// - `&mut var` (mutable borrow)
+/// - `let mut var` (rebinding as mutable)
+///
+/// This is a best-effort syntactic check — it may miss mutations through method calls.
+fn check_syntactic_mutation(
+    tokens: &TokenStream,
+    free_vars: &[String],
+) -> Vec<String> {
+    let free_set: std::collections::HashSet<&str> =
+        free_vars.iter().map(|s| s.as_str()).collect();
+    let mut mutated = std::collections::BTreeSet::new();
+    check_mutation_inner(tokens, &free_set, &mut mutated);
+    mutated.into_iter().collect()
+}
+
+fn check_mutation_inner(
+    tokens: &TokenStream,
+    free_vars: &std::collections::HashSet<&str>,
+    mutated: &mut std::collections::BTreeSet<String>,
+) {
+    let mut iter = tokens.clone().into_iter().peekable();
+    let mut prev_was_mut = false;
+    let mut prev_was_amp_mut = false; // saw `&` then `mut`
+
+    while let Some(tt) = iter.next() {
+        match &tt {
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                if name == "mut" {
+                    prev_was_mut = true;
+                    continue;
+                }
+                if free_vars.contains(name.as_str()) {
+                    // Check: `let mut free_var` or `&mut free_var`
+                    if prev_was_mut || prev_was_amp_mut {
+                        mutated.insert(name.clone());
+                    }
+                    // Check: `free_var =`, `free_var +=`, `free_var -=`, etc.
+                    if let Some(TokenTree::Punct(p)) = iter.peek() {
+                        let ch = p.as_char();
+                        if ch == '=' || ch == '+' || ch == '-' || ch == '*' || ch == '/' {
+                            // Could be `=`, `+=`, `-=`, `*=`, `/=`
+                            // For `=`, make sure it's not `==`
+                            let spacing = p.spacing();
+                            if ch == '=' && spacing == proc_macro2::Spacing::Joint {
+                                // `==` — not an assignment
+                            } else if ch == '='  {
+                                // `= ` — assignment
+                                mutated.insert(name.clone());
+                            } else if spacing == proc_macro2::Spacing::Joint {
+                                // `+=`, `-=`, etc. — compound assignment
+                                mutated.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                prev_was_mut = false;
+                prev_was_amp_mut = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == '&' => {
+                // Check for `& mut`
+                if prev_was_mut {
+                    prev_was_mut = false;
+                }
+                // Peek ahead for `mut`
+                if let Some(TokenTree::Ident(next)) = iter.peek() {
+                    if next.to_string() == "mut" {
+                        prev_was_amp_mut = true;
+                        iter.next(); // consume `mut`
+                        continue;
+                    }
+                }
+                prev_was_mut = false;
+                prev_was_amp_mut = false;
+            }
+            TokenTree::Group(g) => {
+                check_mutation_inner(&g.stream(), free_vars, mutated);
+                prev_was_mut = false;
+                prev_was_amp_mut = false;
+            }
+            _ => {
+                prev_was_mut = false;
+                prev_was_amp_mut = false;
+            }
+        }
+    }
 }
 
 /// Collect identifiers that appear in `let` bindings or closure parameters in a token stream.
