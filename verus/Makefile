@@ -1,9 +1,11 @@
 VERUS := /Users/mrtuttle/tools/verus/verus
-EXTRACTOR := cargo run --package verus_extractor
-INPUT := hydro_std/src/quorum.rs
-OUTPUT := verus_extractor/output/quorum_extracted.rs
-PROOF_ABSTRACT := verus_extractor/verification/proof.rs
-PROOF_DETERMINISM := verus_extractor/verification/sliced_determinism.rs
+WORKSPACE_ROOT := $(shell cd .. && pwd)
+EXTRACTOR := cargo run --manifest-path extractor/Cargo.toml
+INPUT := ../hydro_std/src/quorum.rs
+OUTPUT := extractor/output/quorum_extracted.rs
+PROOF_ABSTRACT := proof/abstract_proof.rs
+PROOF_DETERMINISM := proof/sliced_determinism.rs
+PROOF_EXEC := proof/quorum_exec.rs
 
 .PHONY: all build extract verify gap clean
 
@@ -11,8 +13,8 @@ all: build extract verify gap
 
 ## Build the extractor tool
 build:
-	@echo "=== Building verus_extractor ==="
-	cargo build --package verus_extractor
+	@echo "=== Building sliced_extractor ==="
+	cargo build --manifest-path extractor/Cargo.toml
 	@echo
 
 ## Run the extractor on quorum.rs to produce lambda-lifted output
@@ -22,13 +24,16 @@ extract: build
 	@echo "Output written to $(OUTPUT)"
 	@echo
 
-## Run Verus on both proof files
+## Run Verus on all proof files
 verify:
 	@echo "=== Verifying abstract determinism proof ==="
-	$(VERUS) $(PROOF_ABSTRACT)
+	cd proof && $(VERUS) abstract_proof.rs
 	@echo
 	@echo "=== Verifying quorum determinism proof ==="
-	$(VERUS) $(PROOF_DETERMINISM)
+	cd proof && $(VERUS) sliced_determinism.rs
+	@echo
+	@echo "=== Verifying exec bridge ==="
+	cd proof && $(VERUS) quorum_exec.rs
 	@echo
 
 ## Show the trust gap: compare what the code does vs what the proof reasons about
