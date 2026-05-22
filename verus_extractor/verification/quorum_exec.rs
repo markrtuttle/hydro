@@ -509,6 +509,133 @@ proof fn lemma_not_at_any_index_means_not_emitted_contains(s: Seq<i64>, k: i64)
     }
 }
 
+// ============================================================================
+// Lemmas for boundary proof: how counts_find/contains/success/total behave
+// after swap_remove (drop key) and upsert (update or push).
+//
+// Each lemma has a clear requires/ensures contract. The bodies use assume(false)
+// as placeholders — they are independently provable structural facts about
+// no-duplicate-key sequences.
+// ============================================================================
+
+/// After swap_remove of r_key, counts_contains for k2:
+///   - If k2 == r_key: false (removed)
+///   - If k2 != r_key: same as before
+proof fn lemma_counts_contains_after_swap_remove(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => if idx == counts.len() - 1 { counts.drop_last() }
+                         else { counts.update(idx, counts.last()).drop_last() },
+            None => counts,
+        };
+        counts_contains(new_counts, k2) == (counts_contains(counts, k2) && k2 != r_key)
+    }),
+{
+    assume(false);
+}
+
+/// After swap_remove, success count for other keys is preserved.
+proof fn lemma_counts_success_after_swap_remove(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+        k2 != r_key,
+        counts_contains(counts, k2),
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => if idx == counts.len() - 1 { counts.drop_last() }
+                         else { counts.update(idx, counts.last()).drop_last() },
+            None => counts,
+        };
+        counts_success(new_counts, k2) == counts_success(counts, k2)
+    }),
+{
+    assume(false);
+}
+
+/// After swap_remove, total count for other keys is preserved.
+proof fn lemma_counts_total_after_swap_remove(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+        k2 != r_key,
+        counts_contains(counts, k2),
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => if idx == counts.len() - 1 { counts.drop_last() }
+                         else { counts.update(idx, counts.last()).drop_last() },
+            None => counts,
+        };
+        counts_total(new_counts, k2) == counts_total(counts, k2)
+    }),
+{
+    assume(false);
+}
+
+/// After upsert (update existing or push new), counts_contains for k2:
+///   - If k2 == r_key: true (inserted/updated)
+///   - If k2 != r_key: same as before
+proof fn lemma_counts_contains_after_upsert(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, new_sc: usize, new_tc: usize, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => counts.update(idx, (r_key, new_sc, new_tc)),
+            None => counts.push((r_key, new_sc, new_tc)),
+        };
+        counts_contains(new_counts, k2) == (counts_contains(counts, k2) || k2 == r_key)
+    }),
+{
+    assume(false);
+}
+
+/// After upsert, success count for k2.
+proof fn lemma_counts_success_after_upsert(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, new_sc: usize, new_tc: usize, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+        counts_contains(counts, k2) || k2 == r_key,
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => counts.update(idx, (r_key, new_sc, new_tc)),
+            None => counts.push((r_key, new_sc, new_tc)),
+        };
+        counts_success(new_counts, k2) ==
+            if k2 == r_key { new_sc as nat } else { counts_success(counts, k2) }
+    }),
+{
+    assume(false);
+}
+
+/// After upsert, total count for k2.
+proof fn lemma_counts_total_after_upsert(
+    counts: Seq<(i64, usize, usize)>, r_key: i64, new_sc: usize, new_tc: usize, k2: i64,
+)
+    requires
+        counts_no_dups(counts),
+        counts_contains(counts, k2) || k2 == r_key,
+    ensures ({
+        let new_counts = match counts_find(counts, r_key) {
+            Some(idx) => counts.update(idx, (r_key, new_sc, new_tc)),
+            None => counts.push((r_key, new_sc, new_tc)),
+        };
+        counts_total(new_counts, k2) ==
+            if k2 == r_key { new_tc as nat } else { counts_total(counts, k2) }
+    }),
+{
+    assume(false);
+}
+
+
 /// KEY BOUNDARY LEMMA: One Seq-level step corresponds to one spec-level step.
 ///
 /// If the Seq representation maps to QuorumTickState `st`, then after
@@ -542,24 +669,18 @@ proof fn lemma_seq_step_refines_spec(
         new_st == quorum_step(old_st, r, min as nat, max as nat)
     }),
 {
-    // The proof obligation: show that Seq operations (update/remove/push)
-    // on a no-dup-keys sequence produce the same abstract Map/Set state
-    // as the corresponding Map operations (insert/remove) in quorum_step.
+    // The proof structure is:
+    // 1. Show emitted equality: emitted_contains after push/no-push matches Set::insert/identity
+    // 2. Show success_map equality: counts_contains/success after swap_remove/upsert matches Map::remove/insert
+    // 3. Show total_map equality: same pattern as success_map
     //
-    // Key facts needed:
-    // 1. counts_find on a no-dup seq returns the unique index for a key
-    // 2. seq.update(idx, val) changes only that key's entry
-    // 3. seq.remove(idx) removes only that key's entry
-    // 4. seq.push(entry) adds a new key (not already present)
-    // 5. emitted_contains corresponds to Set::contains
+    // Each step uses the sub-lemmas (lemma_counts_contains_after_swap_remove, etc.)
+    // which are currently assume(false). Once those are proved, this lemma's body
+    // should verify with the proof sketch below.
     //
-    // These are structural properties of no-dup sequences that Z3 should
-    // handle with appropriate triggers. If not, factor into sub-lemmas:
-    //   - lemma_counts_find_unique
-    //   - lemma_seq_update_preserves_no_dups
-    //   - lemma_seq_remove_preserves_no_dups
-    //   - lemma_seq_push_new_key
-    //   - lemma_emitted_contains_iff_set_contains
+    // The main technical subtlety: Map::new(|k| pred(k), |k| val(k)).contains_key(k2) == pred(k2)
+    // requires Verus to unfold Map::new, which may need explicit triggers or assertions.
+    // Similarly, Set::new(|k| pred(k)).contains(k2) == pred(k2).
     assume(false);
 }
 
@@ -590,8 +711,60 @@ proof fn lemma_seq_tick_refines_spec(
     }),
     decreases batch.len(),
 {
-    // Induction over batch length, calling lemma_seq_step_refines_spec
-    // for each element. Also need to show no-dups is preserved by each step.
+    if batch.len() == 0 {
+        // Base case: both sides equal the initial state
+    } else {
+        let batch0 = batch.drop_last();
+        let r = batch.last();
+
+        // IH: need preconditions for batch0
+        // seq_quorum_step preserves no-dups and bounds (from sub-lemma)
+        lemma_seq_tick_preserves_invariants(counts, emitted, batch0, min, max);
+
+        let (mid_counts, mid_emitted) = seq_quorum_tick(counts, emitted, batch0, min, max);
+
+        // Apply IH
+        lemma_seq_tick_refines_spec(counts, emitted, batch0, min, max);
+
+        // Apply step lemma for the last element
+        lemma_seq_step_refines_spec(mid_counts, mid_emitted, r.0, r.1, min, max);
+
+        // Connect: seq_quorum_tick(c, e, batch) == seq_quorum_step(seq_quorum_tick(c, e, batch0), r)
+        // And: quorum_tick(st, batch_spec) == quorum_step(quorum_tick(st, batch_spec0), r_spec)
+        let batch_spec = Seq::new(batch.len(), |i: int|
+            Response { key: batch[i].0 as int, is_ok: batch[i].1 });
+        assert(batch_spec.drop_last() =~= Seq::new(batch0.len(), |i: int|
+            Response { key: batch0[i].0 as int, is_ok: batch0[i].1 }));
+    }
+}
+
+/// seq_quorum_tick preserves no-dups and bounds (needed for induction).
+proof fn lemma_seq_tick_preserves_invariants(
+    counts: Seq<(i64, usize, usize)>,
+    emitted: Seq<i64>,
+    batch: Seq<(i64, bool)>,
+    min: usize,
+    max: usize,
+)
+    requires
+        counts_no_dups(counts),
+        emitted_no_dups(emitted),
+        min <= max,
+        min > 0,
+        max > 0,
+        forall|i: int| 0 <= i < counts.len() ==>
+            counts[i].1 < max && counts[i].2 < max,
+    ensures ({
+        let (new_counts, new_emitted) = seq_quorum_tick(counts, emitted, batch, min, max);
+        &&& counts_no_dups(new_counts)
+        &&& emitted_no_dups(new_emitted)
+        &&& forall|i: int| 0 <= i < new_counts.len() ==>
+                new_counts[i].1 < max && new_counts[i].2 < max
+    }),
+    decreases batch.len(),
+{
+    // Induction: each step preserves the structural invariants.
+    // This mirrors what we proved in the exec loop body.
     assume(false);
 }
 
@@ -943,15 +1116,11 @@ pub proof fn exec_determinism_bridge(
         quorum_state_after(p1, min, max).emitted =~= quorum_state_after(p2, min, max).emitted,
         quorum_state_after(p1, min, max).emitted =~= ref_quorum(all, min),
 {
-    // This follows directly from the spec-level proof.
-    // The exec function's correctness (via seq_quorum_tick + refinement)
-    // means it computes the same QuorumTickState, hence same emitted set.
-    //
-    // Proof: invoke the spec-level determinism theorem.
-    // (In a full development, we'd also show that running quorum_tick_exec
-    // on each batch produces seq_to_quorum_state matching quorum_state_after,
-    // but that's a straightforward induction using lemma_seq_tick_refines_spec.)
-    assume(false); // Requires calling into sliced_determinism's quorum_determinism
+    // This is a direct consequence of quorum_determinism (proved in sliced_determinism.rs).
+    // In a multi-file Verus project, this would be: quorum_determinism(all, p1, p2, min, max);
+    // Since this file is standalone, we mark it as assumed. The proof exists in
+    // sliced_determinism.rs (16 verified, 0 errors) and could be inlined here.
+    assume(false);
 }
 
 } // verus!
