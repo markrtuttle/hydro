@@ -220,6 +220,7 @@ proof fn lemma_emitted_contains_at_index(s: Seq<i64>, idx: int, k: i64)
 
 /// Spec-level "step" on Seq representation.
 /// Mirrors quorum_step but operates on Seq<(i64,usize,usize)> and Seq<i64>.
+/// Uses swap_remove semantics: update(idx, last).drop_last() to match Vec::swap_remove.
 pub open spec fn seq_step_counts(
     counts: Seq<(i64, usize, usize)>,
     r_key: i64,
@@ -228,9 +229,13 @@ pub open spec fn seq_step_counts(
     max: usize,
 ) -> Seq<(i64, usize, usize)> {
     if new_tc as nat >= max as nat {
-        // Remove the entry (if present)
+        // Remove the entry via swap_remove semantics
         match counts_find(counts, r_key) {
-            Some(idx) => counts.remove(idx),
+            Some(idx) => if idx == counts.len() - 1 {
+                counts.drop_last()
+            } else {
+                counts.update(idx, counts.last()).drop_last()
+            },
             None => counts,
         }
     } else {
@@ -313,6 +318,194 @@ pub open spec fn seq_to_quorum_state(
             |k: int| counts_total(counts, k as i64),
         ),
         emitted: Set::new(|k: int| emitted_contains(emitted, k as i64)),
+    }
+}
+
+// ============================================================================
+// Auxiliary lemmas for loop body proof
+// ============================================================================
+
+/// If s[idx].0 == k and no dups, then counts_find(s, k) == Some(idx).
+proof fn lemma_counts_find_at_index(s: Seq<(i64, usize, usize)>, idx: int, k: i64)
+    requires
+        counts_no_dups(s),
+        0 <= idx < s.len(),
+        s[idx].0 == k,
+    ensures
+        counts_find(s, k) == Some(idx),
+    decreases s.len(),
+{
+    if idx == s.len() - 1 {
+        // k is the last element — counts_find returns Some(len-1)
+    } else {
+        // k is not the last element. Since no dups, last element != k.
+        assert(s[s.len() - 1].0 != k);  // from no_dups: idx < s.len()-1
+        lemma_counts_find_at_index(s.drop_last(), idx, k);
+    }
+}
+
+/// If no element has key k, then counts_find returns None.
+proof fn lemma_counts_find_none(s: Seq<(i64, usize, usize)>, k: i64)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> s[i].0 != k,
+    ensures
+        counts_find(s, k) == None::<int>,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+    } else {
+        lemma_counts_find_none(s.drop_last(), k);
+    }
+}
+
+/// swap_remove on a no-dups seq preserves no-dups.
+proof fn lemma_swap_remove_preserves_no_dups(s: Seq<(i64, usize, usize)>, idx: int)
+    requires
+        counts_no_dups(s),
+        0 <= idx < s.len(),
+    ensures
+        counts_no_dups(
+            if idx == s.len() - 1 { s.drop_last() }
+            else { s.update(idx, s.last()).drop_last() }
+        ),
+{
+    let result = if idx == s.len() - 1 { s.drop_last() }
+                 else { s.update(idx, s.last()).drop_last() };
+    assert forall|i: int, j: int|
+        0 <= i < j < result.len() implies result[i].0 != result[j].0
+    by {
+        // All elements of result are elements of s (at different positions).
+        // Since s has no dups, neither does result.
+        if idx == s.len() - 1 {
+            // result == s.drop_last(), elements are s[0..len-1]
+            assert(result[i] == s[i]);
+            assert(result[j] == s[j]);
+        } else {
+            // result == s.update(idx, s[len-1]).drop_last()
+            // result[k] = if k == idx then s[len-1] else s[k], for k < len-1
+            let last_idx = s.len() - 1;
+            let si = if i == idx { s[last_idx] } else { s[i] };
+            let sj = if j == idx { s[last_idx] } else { s[j] };
+            assert(result[i] == si);
+            assert(result[j] == sj);
+            // Need to show si.0 != sj.0
+            // Map i,j back to original indices in s
+            let orig_i: int = if i == idx { last_idx } else { i };
+            let orig_j: int = if j == idx { last_idx } else { j };
+            // orig_i != orig_j (since i != j and the mapping is injective for i,j < last_idx)
+            assert(orig_i != orig_j);
+            assert(0 <= orig_i < s.len());
+            assert(0 <= orig_j < s.len());
+        }
+    }
+}
+
+/// update at idx preserves no-dups when the key doesn't change.
+proof fn lemma_update_same_key_preserves_no_dups(
+    s: Seq<(i64, usize, usize)>, idx: int, val: (i64, usize, usize),
+)
+    requires
+        counts_no_dups(s),
+        0 <= idx < s.len(),
+        val.0 == s[idx].0,
+    ensures
+        counts_no_dups(s.update(idx, val)),
+{
+    let result = s.update(idx, val);
+    assert forall|i: int, j: int|
+        0 <= i < j < result.len() implies result[i].0 != result[j].0
+    by {
+        assert(result[i].0 == if i == idx { val.0 } else { s[i].0 });
+        assert(result[j].0 == if j == idx { val.0 } else { s[j].0 });
+        // val.0 == s[idx].0, so result[k].0 == s[k].0 for all k
+    }
+}
+
+/// push preserves no-dups when the new key is not already present.
+proof fn lemma_push_preserves_no_dups(
+    s: Seq<(i64, usize, usize)>, val: (i64, usize, usize),
+)
+    requires
+        counts_no_dups(s),
+        forall|i: int| 0 <= i < s.len() ==> s[i].0 != val.0,
+    ensures
+        counts_no_dups(s.push(val)),
+{
+    let result = s.push(val);
+    assert forall|i: int, j: int|
+        0 <= i < j < result.len() implies result[i].0 != result[j].0
+    by {
+        if j == s.len() {
+            // j is the new element
+            assert(result[j].0 == val.0);
+            assert(result[i].0 == s[i].0);
+        } else {
+            // both in original
+            assert(result[i].0 == s[i].0);
+            assert(result[j].0 == s[j].0);
+        }
+    }
+}
+
+/// push preserves emitted_no_dups when the new key is not already present.
+proof fn lemma_emitted_push_preserves_no_dups(s: Seq<i64>, k: i64)
+    requires
+        emitted_no_dups(s),
+        !emitted_contains(s, k),
+    ensures
+        emitted_no_dups(s.push(k)),
+{
+    // First show: !emitted_contains means k is not at any index
+    lemma_not_emitted_contains_means_not_at_any_index(s, k);
+    let result = s.push(k);
+    assert forall|i: int, j: int|
+        0 <= i < j < result.len() implies result[i] != result[j]
+    by {
+        if j == s.len() {
+            assert(result[j] == k);
+            assert(result[i] == s[i]);
+        } else {
+            assert(result[i] == s[i]);
+            assert(result[j] == s[j]);
+        }
+    }
+}
+
+/// If !emitted_contains(s, k), then s[i] != k for all valid i.
+proof fn lemma_not_emitted_contains_means_not_at_any_index(s: Seq<i64>, k: i64)
+    requires
+        !emitted_contains(s, k),
+    ensures
+        forall|i: int| 0 <= i < s.len() ==> s[i] != k,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+    } else {
+        assert(s[s.len() - 1] != k);
+        lemma_not_emitted_contains_means_not_at_any_index(s.drop_last(), k);
+        assert forall|i: int| 0 <= i < s.len() implies s[i] != k by {
+            if i < s.len() - 1 {
+                assert(s.drop_last()[i] == s[i]);
+            }
+        }
+    }
+}
+
+/// If s[i] != k for all valid i, then !emitted_contains(s, k).
+proof fn lemma_not_at_any_index_means_not_emitted_contains(s: Seq<i64>, k: i64)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> s[i] != k,
+    ensures
+        !emitted_contains(s, k),
+    decreases s.len(),
+{
+    if s.len() == 0 {
+    } else {
+        assert(s[s.len() - 1] != k);
+        assert forall|i: int| 0 <= i < s.drop_last().len() implies s.drop_last()[i] != k by {
+            assert(s.drop_last()[i] == s[i]);
+        }
+        lemma_not_at_any_index_means_not_emitted_contains(s.drop_last(), k);
     }
 }
 
@@ -439,7 +632,8 @@ fn quorum_tick_exec(
         emitted_no_dups(old(emitted)@),
         forall|i: int| #![trigger old(counts)@[i]]
             0 <= i < old(counts)@.len() ==>
-            old(counts)@[i].1 < max && old(counts)@[i].2 < max,
+            old(counts)@[i].1 < max && old(counts)@[i].2 < max
+            && old(counts)@[i].1 <= old(counts)@[i].2,
     ensures ({
         let batch_seq = Seq::new(batch@.len(), |i: int| (batch@[i].key, batch@[i].is_ok));
         let (exp_counts, exp_emitted) =
@@ -461,7 +655,8 @@ fn quorum_tick_exec(
             emitted_no_dups(emitted@),
             forall|i: int| #![trigger counts@[i]]
                 0 <= i < counts@.len() ==>
-                counts@[i].1 < max && counts@[i].2 < max,
+                counts@[i].1 < max && counts@[i].2 < max
+                && counts@[i].1 <= counts@[i].2,
             // Key invariant: current state equals seq_quorum_tick applied
             // to the first `idx` elements of the batch.
             ({
@@ -487,6 +682,13 @@ fn quorum_tick_exec(
                     let fi = found.unwrap() as int;
                     0 <= fi < counts@.len() && counts@[fi].0 == key
                 }),
+            ensures
+                found.is_some() ==> ({
+                    let fi = found.unwrap() as int;
+                    0 <= fi < counts@.len() && counts@[fi].0 == key
+                }),
+                found.is_none() ==> forall|i: int| #![trigger counts@[i]]
+                    0 <= i < counts@.len() ==> counts@[i].0 != key,
             decreases counts@.len() - j,
         {
             if counts[j].0 == key {
@@ -513,6 +715,10 @@ fn quorum_tick_exec(
                 already_emitted ==> emitted_contains(emitted@, key),
                 !already_emitted ==> forall|kk: int| #![trigger emitted@[kk]]
                     0 <= kk < k ==> emitted@[kk] != key,
+            ensures
+                already_emitted ==> emitted_contains(emitted@, key),
+                !already_emitted ==> forall|i: int| #![trigger emitted@[i]]
+                    0 <= i < emitted@.len() ==> emitted@[i] != key,
             decreases emitted@.len() - k,
         {
             if emitted[k] == key {
@@ -522,6 +728,18 @@ fn quorum_tick_exec(
             }
             k = k + 1;
         }
+
+        // Connect already_emitted to emitted_contains
+        proof {
+            if !already_emitted {
+                lemma_not_at_any_index_means_not_emitted_contains(emitted@, key);
+            }
+            // Now: already_emitted <==> emitted_contains(emitted@, key)
+        }
+
+        // Snapshot pre-mutation state (ghost)
+        let ghost pre_counts = counts@;
+        let ghost pre_emitted = emitted@;
 
         // Emit if newly reached quorum
         if new_sc >= min && !already_emitted {
@@ -549,37 +767,145 @@ fn quorum_tick_exec(
         }
 
         proof {
-            // After mutation, the Vec@ (Seq) should equal seq_quorum_step
-            // applied to the previous state. This is where the Seq-based
-            // approach pays off: Vec operations directly correspond to
-            // Seq operations:
-            //   counts.swap_remove(fi) → counts@.remove(fi) (modulo reorder)
-            //   counts.set(fi, v)      → counts@.update(fi, v)
-            //   counts.push(v)         → counts@.push(v)
-            //   emitted.push(v)        → emitted@.push(v)
-            //
-            // The main subtlety: swap_remove swaps the last element into
-            // position fi, which is NOT the same as Seq::remove (which shifts).
-            // We need: swap_remove on a no-dup seq still satisfies no-dups,
-            // and counts_find/counts_success/counts_total give the same
-            // results regardless of element order (since keys are unique).
-            //
-            // TODO: This assume can be discharged by proving:
-            //   1. swap_remove permutes (doesn't lose/gain elements)
-            //   2. counts_find is order-independent on no-dup seqs
-            //   3. set/push maintain no-dups given the key wasn't/was present
             let batch_seq = Seq::new(batch@.len(), |i: int| (batch@[i].key, batch@[i].is_ok));
-            assume({
-                let (exp_counts, exp_emitted) =
-                    seq_quorum_tick(old(counts)@, old(emitted)@, batch_seq.take(idx + 1), min, max);
-                counts@ == exp_counts && emitted@ == exp_emitted
-            });
-            // Also need to re-establish structural invariants after mutation
-            assume(counts_no_dups(counts@));
-            assume(emitted_no_dups(emitted@));
-            assume(forall|i: int| #![trigger counts@[i]]
-                0 <= i < counts@.len() ==>
-                counts@[i].1 < max && counts@[i].2 < max);
+
+            // Step 1: Connect linear scan result to counts_find
+            match found {
+                Some(fi) => {
+                    lemma_counts_find_at_index(pre_counts, fi as int, key);
+                    assert(counts_find(pre_counts, key) == Some(fi as int));
+                }
+                None => {
+                    // After loop: j == counts@.len(), invariant gives full range
+                    lemma_counts_find_none(pre_counts, key);
+                    assert(counts_find(pre_counts, key) == None::<int>);
+                }
+            }
+
+            // Step 2: Show emitted@ == seq_step_emitted(pre_emitted, key, new_sc, min)
+            if new_sc >= min && !already_emitted {
+                // We pushed key. already_emitted == false means !emitted_contains
+                assert(emitted@ =~= pre_emitted.push(key));
+            } else {
+                // We didn't push.
+                assert(emitted@ =~= pre_emitted);
+            }
+            // Connect already_emitted to emitted_contains for the spec
+            assert(emitted@ =~= seq_step_emitted(pre_emitted, key, new_sc, min));
+
+            // Step 3: Show counts@ == seq_step_counts(pre_counts, key, new_sc, new_tc, max)
+            if new_tc >= max {
+                match found {
+                    Some(fi) => {
+                        if fi as int == pre_counts.len() - 1 {
+                            assert(counts@ =~= pre_counts.drop_last());
+                        } else {
+                            assert(counts@ =~= pre_counts.update(fi as int, pre_counts.last()).drop_last());
+                        }
+                    }
+                    None => {
+                        assert(counts@ =~= pre_counts);
+                    }
+                }
+            } else {
+                match found {
+                    Some(fi) => {
+                        assert(counts@ =~= pre_counts.update(fi as int, (key, new_sc, new_tc)));
+                    }
+                    None => {
+                        assert(counts@ =~= pre_counts.push((key, new_sc, new_tc)));
+                    }
+                }
+            }
+            assert(counts@ =~= seq_step_counts(pre_counts, key, new_sc, new_tc, max));
+
+            // Step 4: Show old_sc/old_tc match counts_success/counts_total
+            assert(old_sc as nat == counts_success(pre_counts, key));
+            assert(old_tc as nat == counts_total(pre_counts, key));
+
+            // Step 5: Connect to seq_quorum_step
+            assert((counts@, emitted@) =~= seq_quorum_step(
+                pre_counts, pre_emitted, key, r.is_ok, min, max));
+
+            // Step 6: Unfold seq_quorum_tick for take(idx+1)
+            assert(batch_seq.take((idx + 1) as int).drop_last() =~= batch_seq.take(idx as int));
+            assert(batch_seq.take((idx + 1) as int).last() == batch_seq[idx as int]);
+            assert(batch_seq[idx as int] == (key, r.is_ok));
+
+            // Step 7: Re-establish counts_no_dups
+            if new_tc >= max {
+                match found {
+                    Some(fi) => {
+                        lemma_swap_remove_preserves_no_dups(pre_counts, fi as int);
+                    }
+                    None => {}
+                }
+            } else {
+                match found {
+                    Some(fi) => {
+                        lemma_update_same_key_preserves_no_dups(
+                            pre_counts, fi as int, (key, new_sc, new_tc));
+                    }
+                    None => {
+                        lemma_push_preserves_no_dups(pre_counts, (key, new_sc, new_tc));
+                    }
+                }
+            }
+
+            // Step 8: Re-establish emitted_no_dups
+            if new_sc >= min && !emitted_contains(pre_emitted, key) {
+                lemma_emitted_push_preserves_no_dups(pre_emitted, key);
+            }
+
+            // Step 9: Re-establish bounds
+            assert forall|i: int| #![trigger counts@[i]]
+                0 <= i < counts@.len() implies
+                counts@[i].1 < max && counts@[i].2 < max
+                && counts@[i].1 <= counts@[i].2
+            by {
+                if new_tc >= max {
+                    match found {
+                        Some(fi) => {
+                            if fi as int == pre_counts.len() - 1 {
+                                assert(counts@[i] == pre_counts[i]);
+                            } else {
+                                if i == fi as int {
+                                    assert(counts@[i] == pre_counts[pre_counts.len() - 1]);
+                                } else {
+                                    assert(counts@[i] == pre_counts[i]);
+                                }
+                            }
+                        }
+                        None => {
+                            assert(counts@[i] == pre_counts[i]);
+                        }
+                    }
+                } else {
+                    match found {
+                        Some(fi) => {
+                            if i == fi as int {
+                                assert(counts@[i] == (key, new_sc, new_tc));
+                                // new_tc < max (we're in the else branch)
+                                // new_sc <= new_tc because:
+                                //   old_sc <= old_tc (success <= total, from bounds)
+                                //   new_sc = old_sc + (0 or 1), new_tc = old_tc + 1
+                                //   so new_sc <= old_sc + 1 <= old_tc + 1 = new_tc
+                                assert(new_sc <= new_tc);
+                            } else {
+                                assert(counts@[i] == pre_counts[i]);
+                            }
+                        }
+                        None => {
+                            if i == pre_counts.len() {
+                                assert(counts@[i] == (key, new_sc, new_tc));
+                                assert(new_sc <= new_tc);
+                            } else {
+                                assert(counts@[i] == pre_counts[i]);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         idx = idx + 1;
